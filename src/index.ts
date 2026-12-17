@@ -4,6 +4,7 @@ export type {
   DatabaseConfig,
   DatabaseDriver,
   PoolConfig,
+  Transaction,
 } from './core/database.js';
 
 export { createDbCore } from './core/dbCore.js';

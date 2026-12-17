@@ -3,11 +3,41 @@ import type { PoolOptions, ResultSetHeader } from 'mysql2/promise';
 import type { DatabaseConfig } from '../core/database.js';
 import { mysqlDialect } from '../internal/dialect.js';
 import { moduleExport } from '../internal/interop.js';
-import type { Driver, DriverFactory, QueryResult } from './types.js';
+import type {
+  DriverTransaction,
+  QueryResult,
+  TransactionalDriver,
+  TransactionalDriverFactory,
+} from './types.js';
 
-export const createMysqlDriver: DriverFactory = async (
+// The part of mysql2's Pool and PoolConnection that runs a statement.
+type Executable = {
+  execute(sql: string, values: unknown[]): Promise<[unknown, unknown]>;
+};
+
+async function run<R>(
+  target: Executable,
+  sqlText: string,
+  params: readonly unknown[],
+): Promise<QueryResult<R>> {
+  const [result] = await target.execute(sqlText, [...params]);
+
+  // SELECT returns an array of row packets; INSERT/UPDATE/DELETE returns a
+  // ResultSetHeader with affectedRows. Discriminate at runtime.
+  if (Array.isArray(result)) {
+    const rows = result as R[];
+    return { rows, rowCount: rows.length };
+  }
+  const header = result as ResultSetHeader;
+  return {
+    rows: [],
+    rowCount: header.affectedRows,
+  };
+}
+
+export const createMysqlDriver: TransactionalDriverFactory = async (
   config: DatabaseConfig,
-): Promise<Driver> => {
+): Promise<TransactionalDriver> => {
   // Loaded here, not at module top level, so mysql2 is only needed by a
   // consumer that uses this driver.
   const createPool = moduleExport(await import('mysql2/promise'), 'createPool');
@@ -22,6 +52,13 @@ export const createMysqlDriver: DriverFactory = async (
   const pool = createPool(opts);
 
   let closed = false;
+  const assertOpen = (): void => {
+    if (closed) throw new Error('altacore: cannot query a closed driver.');
+  };
+
+  // mysql2 types execute() params more strictly than our `unknown[]`; values
+  // are runtime-safe, they come from the SQL builder.
+  const executable = (target: unknown): Executable => target as Executable;
 
   return {
     kind: 'mysql',
@@ -30,25 +67,37 @@ export const createMysqlDriver: DriverFactory = async (
       sqlText: string,
       params: readonly unknown[],
     ): Promise<QueryResult<R>> {
-      if (closed) {
-        throw new Error('altacore: cannot query a closed driver.');
-      }
-      // mysql2 types execute() params more strictly than our `unknown[]`;
-      // values are runtime-safe, they come from the SQL builder.
-      const [result] = await pool.execute(sqlText, [
-        ...params,
-      ] as unknown as Parameters<typeof pool.execute>[1]);
+      assertOpen();
+      return run<R>(executable(pool), sqlText, params);
+    },
+    async begin(): Promise<DriverTransaction> {
+      assertOpen();
+      const connection = await pool.getConnection();
 
-      // SELECT returns an array of row packets; INSERT/UPDATE/DELETE returns a
-      // ResultSetHeader with affectedRows. Discriminate at runtime.
-      if (Array.isArray(result)) {
-        const rows = result as R[];
-        return { rows, rowCount: rows.length };
+      // Ends the transaction and returns the connection. If ending fails the
+      // connection may still hold the transaction, so it is closed instead.
+      const end = async (finish: () => Promise<void>): Promise<void> => {
+        try {
+          await finish();
+        } catch (error) {
+          connection.destroy();
+          throw error;
+        }
+        connection.release();
+      };
+
+      try {
+        await connection.beginTransaction();
+      } catch (error) {
+        connection.destroy();
+        throw error;
       }
-      const header = result as ResultSetHeader;
+
       return {
-        rows: [],
-        rowCount: header.affectedRows,
+        query: <R = unknown>(sqlText: string, params: readonly unknown[]) =>
+          run<R>(executable(connection), sqlText, params),
+        commit: () => end(() => connection.commit()),
+        rollback: () => end(() => connection.rollback()),
       };
     },
     async close() {

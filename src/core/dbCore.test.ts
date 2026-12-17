@@ -7,12 +7,15 @@ import type { SqlDialect } from '../internal/where.js';
 
 type Captured = { sql: string; params: unknown[] };
 
+// A core reads only the driver, so the doubles here supply nothing else.
+type FakeDatabase = Pick<Database, 'driver'>;
+
 function makeFakeDb(
   rows: unknown[] = [],
   rowCount = 0,
   dialect: SqlDialect = pgDialect,
   kind: DatabaseDriver = 'pg',
-): { db: Database; calls: Captured[] } {
+): { db: FakeDatabase; calls: Captured[] } {
   const calls: Captured[] = [];
   const driver: Driver = {
     kind,
@@ -509,7 +512,7 @@ describe('createDbCore', () => {
   function makeSplitFakeDb(
     pageRows: unknown[],
     total: number,
-  ): { db: Database; calls: Captured[] } {
+  ): { db: FakeDatabase; calls: Captured[] } {
     const calls: Captured[] = [];
     const driver: Driver = {
       kind: 'pg',
@@ -673,7 +676,7 @@ describe('hydration', () => {
   // Queue-based fake: each query consumes the next response, so one db can
   // serve the main select and a follow-up hydration lookup with different rows.
   function makeQueueDb(responses: Array<unknown[]>): {
-    db: Database;
+    db: FakeDatabase;
     calls: Captured[];
   } {
     const calls: Captured[] = [];

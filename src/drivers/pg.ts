@@ -1,11 +1,36 @@
 import type { DatabaseConfig } from '../core/database.js';
 import { pgDialect } from '../internal/dialect.js';
 import { moduleExport } from '../internal/interop.js';
-import type { Driver, DriverFactory, QueryResult } from './types.js';
+import type {
+  DriverTransaction,
+  QueryResult,
+  TransactionalDriver,
+  TransactionalDriverFactory,
+} from './types.js';
 
-export const createPgDriver: DriverFactory = async (
+// The part of pg's Pool and PoolClient that runs a statement.
+type Queryable = {
+  query(
+    text: string,
+    values?: unknown[],
+  ): Promise<{ rows: unknown[]; rowCount: number | null; command: string }>;
+};
+
+async function run<R>(
+  target: Queryable,
+  sqlText: string,
+  params: readonly unknown[],
+): Promise<QueryResult<R>> {
+  const result = await target.query(sqlText, [...params]);
+  return {
+    rows: result.rows as R[],
+    rowCount: result.rowCount ?? 0,
+  };
+}
+
+export const createPgDriver: TransactionalDriverFactory = async (
   config: DatabaseConfig,
-): Promise<Driver> => {
+): Promise<TransactionalDriver> => {
   // Loaded here, not at module top level, so pg is only needed by a consumer
   // that uses this driver.
   const Pool = moduleExport(await import('pg'), 'Pool');
@@ -18,6 +43,9 @@ export const createPgDriver: DriverFactory = async (
   });
 
   let closed = false;
+  const assertOpen = (): void => {
+    if (closed) throw new Error('altacore: cannot query a closed driver.');
+  };
 
   return {
     kind: 'pg',
@@ -26,15 +54,65 @@ export const createPgDriver: DriverFactory = async (
       sqlText: string,
       params: readonly unknown[],
     ): Promise<QueryResult<R>> {
-      if (closed) {
-        throw new Error('altacore: cannot query a closed driver.');
+      assertOpen();
+      return run<R>(pool, sqlText, params);
+    },
+    async begin(): Promise<DriverTransaction> {
+      assertOpen();
+      const client = await pool.connect();
+
+      // A connection that drops while it is checked out emits 'error' on the
+      // client, and an 'error' nobody listens for is thrown by Node. Listen,
+      // and let the next statement report the failure.
+      const ignore = (): void => undefined;
+      client.on('error', ignore);
+
+      let released = false;
+      // `broken` makes the pool discard the connection instead of reusing it.
+      const release = (broken: boolean): void => {
+        if (released) return;
+        released = true;
+        client.removeListener('error', ignore);
+        client.release(broken);
+      };
+
+      try {
+        await client.query('BEGIN');
+      } catch (error) {
+        release(true);
+        throw error;
       }
-      const result = await pool.query<Record<string, unknown>>(sqlText, [
-        ...params,
-      ]);
+
       return {
-        rows: result.rows as R[],
-        rowCount: result.rowCount ?? 0,
+        query: <R = unknown>(sqlText: string, params: readonly unknown[]) =>
+          run<R>(client, sqlText, params),
+        async commit() {
+          let command: string;
+          try {
+            command = (await client.query('COMMIT')).command;
+          } catch (error) {
+            release(true);
+            throw error;
+          }
+          release(false);
+          // Once a statement fails, PostgreSQL refuses the rest of the
+          // transaction, and answers its COMMIT with ROLLBACK and no error.
+          if (command === 'ROLLBACK') {
+            throw new Error(
+              'altacore: the transaction was rolled back, not committed: ' +
+                'a statement in it had failed.',
+            );
+          }
+        },
+        async rollback() {
+          try {
+            await client.query('ROLLBACK');
+          } catch (error) {
+            release(true);
+            throw error;
+          }
+          release(false);
+        },
       };
     },
     async close() {

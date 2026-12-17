@@ -17,6 +17,7 @@ const db = createDatabase({
 ```
 
 - `createDatabase` is **synchronous**; the real driver module is dynamically imported and the connection established lazily on the first query. `await db.driver.close()` to shut down (idempotent).
+- The returned `Database` is `{ driver, transaction }`. If a project wraps it (a hand-built `{ driver: {...} }`), keep `transaction` from the original: `{ ...db, driver: wrapped }`.
 - `pool` is deliberately minimal: `max` / `min` / `idleTimeoutMillis` only, forwarded to the driver (`min` is ignored on mysql — mysql2 has no minimum-idle). Anything fancier: construct the underlying driver directly.
 
 ## Modeling row types
@@ -372,6 +373,29 @@ const { rows, total } = await users.selectWithCount({
 
 Runs `select` and `count` in parallel over the same `where` + `join`, with `limit`/`offset` dropped from the count. Overloads mirror `select` exactly (projection narrows `rows`, joins nest). With 1:N joins, `total` counts join-result rows, not distinct outer rows.
 
+## Transactions
+
+```ts
+const moved = await db.transaction(async (tx) => {
+  const [from] = await stock.select({ where: { warehouse: 'A', partNum } });
+  if (!from || from.qty < qty) throw new Error('not enough stock'); // → ROLLBACK, error rethrown
+  await stock.update({ where: { id: from.id }, set: { qty: from.qty - qty } });
+  await transfers.insert({ partNum, qty, from: 'A', to: 'B' });
+  await tx.query('SELECT 1'); // raw SQL on the transaction's connection (params optional)
+  return qty; // → COMMIT; db.transaction resolves to it
+});
+```
+
+- **Use the existing module-level cores as they are.** Everything done through `db` while the callback runs is in the transaction automatically (cores, helpers it calls, hydration, `db.driver.query`), via `AsyncLocalStorage`. Do **not** pass `tx` into helpers or re-create cores; there is no `core.withTransaction`. Other requests are unaffected.
+- Commit = the callback's promise resolves; rollback = it rejects or throws. There is no manual `commit()` / `rollback()`: throw to roll back.
+- **`await` everything started in the callback.** A statement issued after it returns is rejected ("transaction that has already ended"), never silently run on the pool. No fire-and-forget queries, timers or background jobs inside it.
+- Statements on a transaction run one at a time in issue order; `Promise.all` / `selectWithCount` are safe but not parallel.
+- Nested `db.transaction` **joins** the outer one (one transaction, no savepoints). If the inner callback fails, the whole transaction rolls back even if the outer catches the error (the outer call rejects, with the inner error as `cause`).
+- Only the `db` whose `transaction` was called is covered; a second `createDatabase` is separate.
+- pg: after any failed statement the transaction cannot continue or commit; catching the error and returning still rejects. mysql/mssql usually undo only the failed statement.
+- Keep transactions short (no HTTP calls inside): each holds a pooled connection and its locks.
+- Not available: isolation level option, savepoints, `FOR UPDATE` through a core (use `tx.query` with raw SQL for a locking read).
+
 ## Raw SQL escape hatch
 
 ```ts
@@ -384,12 +408,12 @@ db.driver.dialect.quoteIdentifier('users'); // "users" / `users` / [users]
 db.driver.dialect.placeholder(1); // '$1' / '?' / '@p1'
 ```
 
-`db.driver.query` also applies the null→undefined row normalization.
+`db.driver.query` also applies the null→undefined row normalization, and inside `db.transaction` it runs on the transaction's connection.
 
 ## Public exports
 
 Values: `createDatabase`, `createDbCore`, `VERSION`.
-Types: `Database`, `DatabaseConfig`, `DatabaseDriver`, `PoolConfig`, `DbCore`, `CreateDbCoreOptions`, `HydrationRelation`, `HydrationSpec`, `TableColumns`, `SelectOptions`, `CountOptions`, `UpdateOptions`, `DeleteOptions`, `Where`, `WhereCondition`, `WhereOperators`, `ExistsSpec`, `SearchSpec`, `SearchMatch`, `ColRef`, `Expr`, `CaseExpr`, `CaseBranch`, `OrderBy`, `Keyset`, `KeysetKey`, `Aggregate`, `JoinType`, `OnPair`, `OnSpec`, `JoinSelect`, `JoinSpec`, `AnyJoin`, `SelectFn`, `SelectWithCountFn`, `Driver`, `DriverFactory`, `QueryResult`.
+Types: `Database`, `DatabaseConfig`, `DatabaseDriver`, `PoolConfig`, `Transaction`, `DbCore`, `CreateDbCoreOptions`, `HydrationRelation`, `HydrationSpec`, `TableColumns`, `SelectOptions`, `CountOptions`, `UpdateOptions`, `DeleteOptions`, `Where`, `WhereCondition`, `WhereOperators`, `ExistsSpec`, `SearchSpec`, `SearchMatch`, `ColRef`, `Expr`, `CaseExpr`, `CaseBranch`, `OrderBy`, `Keyset`, `KeysetKey`, `Aggregate`, `JoinType`, `OnPair`, `OnSpec`, `JoinSelect`, `JoinSpec`, `AnyJoin`, `SelectFn`, `SelectWithCountFn`, `Driver`, `DriverFactory`, `QueryResult`.
 
 Anything not in that list is internal and may change without a major bump. Do not mock `DbCore<T>` by hand-rolling partial objects — the shape includes `tableName` and `selectWithCount`; prefer building through `createDbCore` or typing mocks against `DbCore<T>` so additions surface as type errors.
 
@@ -411,3 +435,4 @@ Anything not in that list is internal and may change without a major bump. Do no
 14. MySQL / MSSQL: a row key that differs from its column by case reads back `undefined` unless the core declares `columns`.
 15. Search boxes go through `where.search`; `match: 'contains'` scans the table, `'words'` needs a full-text index.
 16. Ordering by a rank (or any non-column order) is a `case` expression in `orderBy`, not raw SQL; give it an `else`.
+17. Multi-statement writes that must succeed or fail together go in `db.transaction(async () => { … })`, using the normal cores; await every query inside it.

@@ -919,6 +919,45 @@ const db = createDatabase({
 
 Anything outside this set should be configured by constructing the underlying driver directly — Altacore deliberately keeps this surface small.
 
+## Transactions
+
+`db.transaction` runs a function in one transaction, on one connection. It commits when the function's promise resolves, rolls back when it rejects, and passes the result or the error on.
+
+```ts
+const moved = await db.transaction(async () => {
+  const [from] = await stock.select({ where: { warehouse: 'A', partNum } });
+  if (!from || from.qty < qty) throw new Error('not enough stock'); // rolls back
+
+  await stock.update({ where: { id: from.id }, set: { qty: from.qty - qty } });
+  await transfers.insert({ partNum, qty, from: 'A', to: 'B' });
+  return qty; // commits; db.transaction resolves to it
+});
+```
+
+**The cores need no handle.** While the function is running, everything it does through `db` is part of the transaction: every core created from `db`, the helpers the function calls, hydration lookups, and `db.driver.query`. These are the cores you already have, created once at module level; nothing is passed along or rebuilt. Code running at the same time elsewhere, another request for instance, is not affected and goes on using the pool. (Altacore tracks which code is inside a transaction with Node's `AsyncLocalStorage`.)
+
+The function receives a handle for raw SQL on the transaction's connection, for what the cores do not express, such as a locking read:
+
+```ts
+await db.transaction(async (tx) => {
+  const { rows } = await tx.query<{ qty: number }>(
+    'SELECT qty FROM stock WHERE id = $1 FOR UPDATE',
+    [id],
+  );
+  await stock.update({ where: { id }, set: { qty: rows[0]!.qty - 1 } });
+});
+```
+
+What to know:
+
+- **Await everything the function starts.** A statement issued after the function has returned is rejected; it is not run outside the transaction. A missing `await` is the usual cause.
+- **Statements run one at a time**, in the order they are issued, because a connection carries one at a time. `Promise.all` and `selectWithCount` are safe inside a transaction, but nothing in it runs in parallel.
+- **A transaction started inside another joins it.** There is then one transaction, committed or rolled back as a whole when the outermost function finishes, so a function that opens its own transaction can be called alone or as a step of a larger one. If the inner function fails, the whole transaction rolls back, even when the outer function catches the error: `db.transaction` then rejects with an error whose `cause` is the inner failure. There are no savepoints.
+- **Keep it short.** A transaction holds one pooled connection, and the locks it has taken, until it ends. Do the slow work (an HTTP call, a file upload) before or after.
+- **Only `db` is covered.** A second `createDatabase` has its own pool and its own transactions, even when it points at the same server.
+- **A failed statement follows the engine's own rule.** PostgreSQL refuses the rest of a transaction once a statement in it fails, and will not commit it: if the function catches that error and returns normally, `db.transaction` rejects, saying the transaction was rolled back. MySQL and SQL Server usually undo the failed statement alone and let the transaction go on.
+- **Not supported yet:** choosing an isolation level (each engine's default applies), and a locking read through a core (`FOR UPDATE`); use `tx.query` for that.
+
 ## Raw queries (escape hatch)
 
 If you need to drop down to raw SQL, the driver is exposed at `db.driver`:
@@ -934,6 +973,8 @@ console.log(result.rowCount); // number
 
 await db.driver.close();
 ```
+
+Inside [`db.transaction`](#transactions), `db.driver.query` runs on the transaction's connection like everything else.
 
 Placeholders are dialect-specific: `@p1` for MSSQL, `?` for MySQL, `$1` for PostgreSQL. The dialect helpers are also exposed at `db.driver.dialect`:
 

@@ -19,6 +19,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - With `join` and `limit` / `offset`, the pagination subquery computes the expression once into a column of its own (`_altacore_ord0`, …) and the outer query sorts by that column. The column is removed from the returned rows.
   - `min` / `max` over a `case` are typed `number` and coerced like `count` / `sum` / `avg`.
 - New public type exports: `CaseExpr`, `CaseBranch`.
+- **Transactions** — `db.transaction(async (tx) => { … })` runs a function in one transaction on one connection: committed when its promise resolves, rolled back when it rejects, with the result or the error passed on.
+  - Cores need no handle. While the function runs, everything done through that database is part of the transaction: every core created from it, the helpers the function calls, hydration lookups and `db.driver.query`. Concurrent work elsewhere keeps using the pool. This uses Node's `AsyncLocalStorage`, and it holds for a `Database` that wraps another's driver, since the statements still reach the original.
+  - `tx.query(sql, params?)` runs raw SQL on the transaction's connection.
+  - Statements run one at a time in the order issued, so `Promise.all` and `selectWithCount` are safe inside a transaction.
+  - A statement issued after the function has returned is rejected instead of running outside the transaction.
+  - A transaction started inside another joins it (no savepoints). If the inner one fails, the whole transaction rolls back even when the outer function catches the error; the outer call rejects with the inner failure as `cause`.
+  - On PostgreSQL, a `COMMIT` that the server answers with `ROLLBACK` (a statement in the transaction had failed) rejects instead of resolving as if it had committed.
+  - Not included: isolation levels, savepoints, locking reads through a core.
+- New public type export: `Transaction`.
 
 ### Fixed
 
@@ -30,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`update` and `delete` throw when `where` holds an `undefined` value**, at any depth (including `and` / `or` branches and `exists` sub-filters). The condition used to be dropped, so `where: { orderId: 7, lineNo: undefined }` wrote every line of order 7. `select` and `count` are unchanged and still skip `undefined` values. Code that relied on a write ignoring an `undefined` condition must leave the key out instead.
 - **`DriverFactory` returns `Promise<Driver>`** (was `Driver`), because a factory now awaits the import of its package. Type-only; no public function accepts a `DriverFactory`.
 - **`search` is now a reserved key in `where`**, alongside `and`, `or`, `exists` and `notExists`. A column literally named `search` can no longer be filtered through the property syntax.
+- **`Database` has a second member, `transaction`.** `createDatabase` supplies it, so most code is unaffected. An object typed `Database` and assembled by hand (for example `{ driver: { ...db.driver, query: wrapped } }`) no longer type-checks until it carries the original's: `{ ...db, driver: { … } }`. `createDbCore` now accepts anything with a `driver`, so a test double that supplies only that still works when it is not annotated as `Database`.
 - **`Expr` has a third member, `CaseExpr`** (and with it `OrderBy`, keyset keys and aggregate args). Code that only builds these values is unaffected; code that narrows an `Expr` by hand must handle the new member.
 - **`SqlDialect` gains four required members** used by `search`: `likeOperator`, `likeExtraWildcards`, `castToText` and `fullText`. The three built-in dialects are unaffected; a hand-built `SqlDialect` must add them.
 

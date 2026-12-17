@@ -5,9 +5,10 @@
 // scope, so they cannot see a build that only works under CommonJS. This runs
 // as a plain ES module, where there is none.
 //
-// No database is needed: each query is aimed at a closed local port, so a
-// driver that loaded its package fails with a connection error. Anything else
-// (a missing export, "Dynamic require of … is not supported") is a failure.
+// No database is needed: each query and each transaction is aimed at a closed
+// local port, so a driver that loaded its package fails with a connection
+// error. Anything else (a missing export, "Dynamic require of … is not
+// supported") is a failure.
 //
 // Run after `npm run build`: `npm run smoke`.
 import { createRequire } from 'node:module';
@@ -32,26 +33,35 @@ const builds = {
 
 let failed = false;
 
+// The two ways a database is reached: a pooled query, and a connection taken
+// out of the pool for a transaction.
+const ATTEMPTS = {
+  query: (db) => db.driver.query('SELECT 1', []),
+  transaction: (db) => db.transaction((tx) => tx.query('SELECT 1')),
+};
+
 for (const [format, altacore] of Object.entries(builds)) {
   for (const [driver, connectionString] of Object.entries(TARGETS)) {
-    const db = altacore.createDatabase({ driver, connectionString });
-    let outcome;
-    try {
-      await db.driver.query('SELECT 1', []);
-      outcome = 'query unexpectedly succeeded';
-    } catch (error) {
-      outcome = CONNECTION_ERROR_CODES.has(error?.code)
-        ? undefined
-        : `${error?.name}: ${error?.message}`;
-    } finally {
-      await db.driver.close();
-    }
+    for (const [what, attempt] of Object.entries(ATTEMPTS)) {
+      const db = altacore.createDatabase({ driver, connectionString });
+      let outcome;
+      try {
+        await attempt(db);
+        outcome = `${what} unexpectedly succeeded`;
+      } catch (error) {
+        outcome = CONNECTION_ERROR_CODES.has(error?.code)
+          ? undefined
+          : `${error?.name}: ${error?.message}`;
+      } finally {
+        await db.driver.close();
+      }
 
-    if (outcome === undefined) {
-      console.log(`ok    ${format} ${driver}`);
-    } else {
-      failed = true;
-      console.error(`FAIL  ${format} ${driver} — ${outcome}`);
+      if (outcome === undefined) {
+        console.log(`ok    ${format} ${driver} ${what}`);
+      } else {
+        failed = true;
+        console.error(`FAIL  ${format} ${driver} ${what} — ${outcome}`);
+      }
     }
   }
 }

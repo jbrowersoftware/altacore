@@ -626,7 +626,9 @@ function coerceNumericAggregates(
 type SelectRuntimeInput<T> = SelectInput<T> & { hydrate?: readonly string[] };
 
 export function createDbCore<T, H = NoHydration>(
-  db: Database,
+  // Only the driver is read, so a stand-in that supplies one (a test double,
+  // a wrapped driver) is enough.
+  db: Pick<Database, 'driver'>,
   table: string,
   coreOptions?: CreateDbCoreOptions<T, H>,
 ): DbCore<T, H> {
