@@ -731,6 +731,520 @@ describe('buildSelect — qualified orderBy & COALESCE', () => {
   });
 });
 
+describe('buildSelect — case expressions', () => {
+  type Order = { id: number; userId: number; total: number; status: string };
+  const orders = stubDb<Order>('orders');
+  const ordersJoin = {
+    table: orders,
+    alias: 'o',
+    on: ['id', 'userId'],
+    select: { columns: ['total'] },
+  } as const;
+
+  // Names that start with the term, then names or bios that hold it, then
+  // the rest: the ranking a search box sorts by.
+  const rank = (term: string | undefined) =>
+    ({
+      case: [
+        {
+          when: { search: { term, strings: ['name'], match: 'prefix' } },
+          then: 0,
+        },
+        { when: { search: { term, strings: ['name', 'bio'] } }, then: 1 },
+      ],
+      else: 2,
+    }) as const;
+
+  describe('orderBy', () => {
+    it('orders by CASE WHEN … THEN n ELSE n END', () => {
+      expect(
+        buildSelect<Row>('users', pgDialect, {
+          orderBy: {
+            case: [
+              { when: { active: true }, then: 0 },
+              { when: { age: { gte: 65 }, bio: null }, then: 1 },
+            ],
+            else: 2,
+          },
+        }),
+      ).toEqual({
+        sql:
+          'SELECT * FROM "users" ORDER BY CASE WHEN "active" = $1 THEN 0 ' +
+          'WHEN "age" >= $2 AND "bio" IS NULL THEN 1 ELSE 2 END ASC',
+        params: [true, 65],
+      });
+    });
+
+    it('omits ELSE when there is none, and honors direction', () => {
+      expect(
+        buildSelect<Row>('users', pgDialect, {
+          orderBy: {
+            case: [{ when: { active: true }, then: 1 }],
+            direction: 'desc',
+          },
+        }).sql,
+      ).toBe(
+        'SELECT * FROM "users" ORDER BY CASE WHEN "active" = $1 THEN 1 END DESC',
+      );
+    });
+
+    it('writes then/else as literals, negative and fractional included', () => {
+      expect(
+        buildSelect<Row>('users', pgDialect, {
+          orderBy: {
+            case: [{ when: { active: true }, then: -1 }],
+            else: 2.5,
+          },
+        }),
+      ).toEqual({
+        sql: 'SELECT * FROM "users" ORDER BY CASE WHEN "active" = $1 THEN -1 ELSE 2.5 END ASC',
+        params: [true],
+      });
+    });
+
+    it('numbers its params after WHERE and before later order entries', () => {
+      expect(
+        buildSelect<Row>('users', pgDialect, {
+          where: { active: true },
+          orderBy: [
+            { case: [{ when: { age: { lt: 18 } }, then: 0 }], else: 1 },
+            { coalesce: [{ col: 'bio' }, 'z'] },
+            { col: 'id' },
+          ],
+        }),
+      ).toEqual({
+        sql:
+          'SELECT * FROM "users" WHERE "active" = $1 ' +
+          'ORDER BY CASE WHEN "age" < $2 THEN 0 ELSE 1 END ASC, ' +
+          'COALESCE("bio", $3) ASC, "id" ASC',
+        params: [true, 18, 'z'],
+      });
+    });
+
+    it('ranks a search: prefix hits, then contains hits, then the rest', () => {
+      expect(
+        buildSelect<Row>('users', mssqlDialect, {
+          where: { active: true },
+          orderBy: [rank('jo'), { col: 'name' }],
+          limit: 10,
+        }),
+      ).toEqual({
+        sql:
+          'SELECT * FROM [users] WHERE [active] = @p1 ' +
+          "ORDER BY CASE WHEN [name] LIKE @p2 ESCAPE '!' THEN 0 " +
+          "WHEN ([name] LIKE @p3 ESCAPE '!' OR [bio] LIKE @p4 ESCAPE '!') " +
+          'THEN 1 ELSE 2 END ASC, [name] ASC ' +
+          'OFFSET 0 ROWS FETCH NEXT 10 ROWS ONLY',
+        params: [true, 'jo%', '%jo%', '%jo%'],
+      });
+    });
+
+    it('keeps positional params in SQL order (mysql)', () => {
+      expect(
+        buildSelect<Row>('users', mysqlDialect, {
+          where: { active: true },
+          orderBy: [rank('jo'), { col: 'name' }],
+          limit: 10,
+        }),
+      ).toEqual({
+        sql:
+          'SELECT * FROM `users` WHERE `active` = ? ' +
+          "ORDER BY CASE WHEN `name` LIKE ? ESCAPE '!' THEN 0 " +
+          "WHEN (`name` LIKE ? ESCAPE '!' OR `bio` LIKE ? ESCAPE '!') " +
+          'THEN 1 ELSE 2 END ASC, `name` ASC LIMIT 10',
+        params: [true, 'jo%', '%jo%', '%jo%'],
+      });
+    });
+
+    it('treats a when with nothing to test as true for every row', () => {
+      // The second branch still reads the row, so the expression stays.
+      expect(
+        buildSelect<Row>('users', pgDialect, {
+          orderBy: {
+            case: [
+              { when: { age: { gt: 65 } }, then: 0 },
+              { when: { name: undefined }, then: 1 },
+            ],
+          },
+        }).sql,
+      ).toBe(
+        'SELECT * FROM "users" ORDER BY CASE WHEN "age" > $1 THEN 0 ' +
+          'WHEN 1 = 1 THEN 1 END ASC',
+      );
+    });
+
+    it('leaves out a case that reads no column, with the params it bound', () => {
+      // A blank term empties every when: the rank is the same for all rows.
+      expect(
+        buildSelect<Row>('users', pgDialect, {
+          where: { active: true },
+          orderBy: [rank(''), { coalesce: [{ col: 'bio' }, 'z'] }],
+        }),
+      ).toEqual({
+        sql: 'SELECT * FROM "users" WHERE "active" = $1 ORDER BY COALESCE("bio", $2) ASC',
+        params: [true, 'z'],
+      });
+    });
+
+    it('emits no ORDER BY when the only entry reads no column', () => {
+      expect(
+        buildSelect<Row>('users', pgDialect, { orderBy: rank(undefined) }),
+      ).toEqual({ sql: 'SELECT * FROM "users"', params: [] });
+      // An empty `in` matches nothing, an empty `nin` everything: constants.
+      expect(
+        buildSelect<Row>('users', pgDialect, {
+          orderBy: {
+            case: [
+              { when: { id: { in: [] } }, then: 0 },
+              { when: { id: { nin: [] } }, then: 1 },
+            ],
+          },
+        }),
+      ).toEqual({ sql: 'SELECT * FROM "users"', params: [] });
+    });
+
+    it('falls back to the synthetic order on mssql when the case is left out', () => {
+      // SQL Server rejects an ORDER BY expression that names no column, and
+      // OFFSET/FETCH still needs an ORDER BY.
+      expect(
+        buildSelect<Row>('users', mssqlDialect, {
+          orderBy: rank(' '),
+          limit: 10,
+        }),
+      ).toEqual({
+        sql: 'SELECT * FROM [users] ORDER BY (SELECT NULL) OFFSET 0 ROWS FETCH NEXT 10 ROWS ONLY',
+        params: [],
+      });
+    });
+
+    it('keeps a case when a constant sits beside a column condition', () => {
+      expect(
+        buildSelect<Row>('users', pgDialect, {
+          orderBy: {
+            case: [{ when: { id: { in: [] }, name: 'x' }, then: 0 }],
+            else: 1,
+          },
+        }),
+      ).toEqual({
+        sql: 'SELECT * FROM "users" ORDER BY CASE WHEN 1 = 0 AND "name" = $1 THEN 0 ELSE 1 END ASC',
+        params: ['x'],
+      });
+    });
+
+    it('correlates an EXISTS in a when with the table (single table)', () => {
+      expect(
+        buildSelect<Row>('users', pgDialect, {
+          orderBy: {
+            case: [
+              {
+                when: {
+                  exists: {
+                    table: orders,
+                    on: ['id', 'userId'],
+                    where: { status: 'paid' },
+                  },
+                },
+                then: 0,
+              },
+              {
+                when: { exists: { table: orders, on: ['id', 'userId'] } },
+                then: 1,
+              },
+            ],
+            else: 2,
+          },
+        }),
+      ).toEqual({
+        sql:
+          'SELECT * FROM "users" ORDER BY CASE ' +
+          'WHEN EXISTS (SELECT 1 FROM "orders" AS "_ex0" WHERE ' +
+          '"_ex0"."userId" = "users"."id" AND "_ex0"."status" = $1) THEN 0 ' +
+          'WHEN EXISTS (SELECT 1 FROM "orders" AS "_ex1" WHERE ' +
+          '"_ex1"."userId" = "users"."id") THEN 1 ELSE 2 END ASC',
+        params: ['paid'],
+      });
+    });
+
+    it('qualifies when-conditions by the outer table under a join', () => {
+      expect(
+        buildSelect<Row>('users', pgDialect, {
+          columns: ['id'],
+          join: ordersJoin,
+          orderBy: [
+            { case: [{ when: { name: 'x' }, then: 0 }], else: 1 },
+            { alias: 'o', col: 'total', direction: 'desc' },
+          ],
+        }),
+      ).toEqual({
+        sql:
+          'SELECT "users"."id", "o"."total" AS "o.total" FROM "users" ' +
+          'INNER JOIN "orders" AS "o" ON "users"."id" = "o"."userId" ' +
+          'ORDER BY CASE WHEN "users"."name" = $1 THEN 0 ELSE 1 END ASC, ' +
+          '"o"."total" DESC',
+        params: ['x'],
+      });
+    });
+  });
+
+  describe('paginated joins', () => {
+    it('computes the case in the subquery and sorts the wrapper by that column', () => {
+      expect(
+        buildSelect<Row>('users', pgDialect, {
+          where: { active: true },
+          join: {
+            ...ordersJoin,
+            select: { columns: ['total'], where: { status: 'paid' } },
+          },
+          orderBy: [
+            {
+              case: [{ when: { name: 'x' }, then: 0 }],
+              else: 1,
+              direction: 'desc',
+            },
+            { alias: 'o', col: 'total' },
+            { col: 'id' },
+          ],
+          limit: 10,
+        }),
+      ).toEqual({
+        sql:
+          'SELECT "page".*, "o"."total" AS "o.total" FROM (' +
+          'SELECT *, CASE WHEN "name" = $1 THEN 0 ELSE 1 END AS "_altacore_ord0" ' +
+          'FROM "users" WHERE "active" = $2 ' +
+          'ORDER BY CASE WHEN "name" = $3 THEN 0 ELSE 1 END DESC, "id" ASC ' +
+          'LIMIT 10) AS "page" ' +
+          'INNER JOIN "orders" AS "o" ON "page"."id" = "o"."userId" ' +
+          'AND "o"."status" = $4 ' +
+          'ORDER BY "page"."_altacore_ord0" DESC, "o"."total" ASC, "page"."id" ASC',
+        params: ['x', true, 'x', 'paid'],
+        // `page.*` returns the computed column with the table's own.
+        internalColumns: ['_altacore_ord0'],
+      });
+    });
+
+    it('names each case of several, in order', () => {
+      const out = buildSelect<Row>('users', pgDialect, {
+        columns: ['id'],
+        join: ordersJoin,
+        orderBy: [
+          { case: [{ when: { active: true }, then: 0 }], else: 1 },
+          { col: 'name' },
+          { case: [{ when: { bio: null }, then: 0 }], else: 1 },
+        ],
+        limit: 5,
+      });
+      expect(out.sql).toContain(
+        'SELECT *, CASE WHEN "active" = $1 THEN 0 ELSE 1 END AS "_altacore_ord0", ' +
+          'CASE WHEN "bio" IS NULL THEN 0 ELSE 1 END AS "_altacore_ord1" FROM "users"',
+      );
+      expect(
+        out.sql.endsWith(
+          'ORDER BY "page"."_altacore_ord0" ASC, "page"."name" ASC, ' +
+            '"page"."_altacore_ord1" ASC',
+        ),
+      ).toBe(true);
+      expect(out.params).toEqual([true, true]);
+      // The outer columns are named, so the computed ones never leave `page`.
+      expect(out.internalColumns).toBeUndefined();
+    });
+
+    it('still sorts the wrapper by the column when the case reads no column', () => {
+      // The subquery cannot order by the constant; the wrapper orders by the
+      // column that holds it, which is a column like any other.
+      expect(
+        buildSelect<Row>('users', mssqlDialect, {
+          columns: ['id'],
+          join: ordersJoin,
+          orderBy: rank(''),
+          limit: 10,
+        }),
+      ).toEqual({
+        sql:
+          'SELECT [page].[id], [o].[total] AS [o.total] FROM (' +
+          'SELECT *, CASE WHEN 1 = 1 THEN 0 WHEN 1 = 1 THEN 1 ELSE 2 END AS [_altacore_ord0] ' +
+          'FROM [users] ORDER BY (SELECT NULL) ' +
+          'OFFSET 0 ROWS FETCH NEXT 10 ROWS ONLY) AS [page] ' +
+          'INNER JOIN [orders] AS [o] ON [page].[id] = [o].[userId] ' +
+          'ORDER BY [page].[_altacore_ord0] ASC',
+        params: [],
+      });
+    });
+
+    it('reports no internal columns when nothing is computed', () => {
+      const out = buildSelect<Row>('users', pgDialect, {
+        join: ordersJoin,
+        orderBy: { col: 'name' },
+        limit: 5,
+      });
+      expect(out).not.toHaveProperty('internalColumns');
+    });
+  });
+
+  describe('keyset', () => {
+    it('seeks and orders by a case key', () => {
+      const key = { case: [{ when: { active: true }, then: 0 }], else: 1 };
+      expect(
+        buildSelect<Row>('users', pgDialect, {
+          keyset: {
+            keys: [{ expr: key }, { expr: { col: 'id' } }],
+            after: [0, 40],
+            limit: 5,
+          },
+        }),
+      ).toEqual({
+        sql:
+          'SELECT * FROM "users" WHERE (' +
+          'CASE WHEN "active" = $1 THEN 0 ELSE 1 END > $2 OR ' +
+          '(CASE WHEN "active" = $3 THEN 0 ELSE 1 END = $4 AND "id" > $5)) ' +
+          'ORDER BY CASE WHEN "active" = $6 THEN 0 ELSE 1 END ASC, "id" ASC ' +
+          'LIMIT 5',
+        params: [true, 0, true, 0, 40, true],
+      });
+    });
+  });
+
+  describe('aggregates and groupBy', () => {
+    it('sums and counts the rows that meet a condition', () => {
+      expect(
+        buildSelect<Row>('users', pgDialect, {
+          columns: ['active'],
+          where: { age: { gt: 18 } },
+          groupBy: { col: 'active' },
+          aggregates: [
+            {
+              fn: 'sum',
+              arg: { case: [{ when: { bio: null }, then: 1 }], else: 0 },
+              as: 'noBio',
+            },
+            {
+              fn: 'count',
+              arg: { case: [{ when: { name: { like: 'A%' } }, then: 1 }] },
+              as: 'startsWithA',
+            },
+          ],
+        }),
+      ).toEqual({
+        sql:
+          'SELECT "active", ' +
+          'SUM(CASE WHEN "bio" IS NULL THEN 1 ELSE 0 END) AS "noBio", ' +
+          'COUNT(CASE WHEN "name" LIKE $1 THEN 1 END) AS "startsWithA" ' +
+          'FROM "users" WHERE "age" > $2 GROUP BY "active"',
+        // The SELECT list comes first, so its params do too.
+        params: ['A%', 18],
+      });
+    });
+
+    it('keeps a case that reads no column inside an aggregate', () => {
+      // Valid in a SELECT list on every engine, and the count is still right.
+      expect(
+        buildSelect<Row>('users', pgDialect, {
+          columns: ['active'],
+          groupBy: { col: 'active' },
+          aggregates: [
+            {
+              fn: 'sum',
+              arg: { case: [{ when: { name: undefined }, then: 1 }], else: 0 },
+              as: 'n',
+            },
+          ],
+        }).sql,
+      ).toBe(
+        'SELECT "active", SUM(CASE WHEN 1 = 1 THEN 1 ELSE 0 END) AS "n" ' +
+          'FROM "users" GROUP BY "active"',
+      );
+    });
+
+    it('qualifies an aggregate case under a join', () => {
+      expect(
+        buildSelect<Row>('users', pgDialect, {
+          columns: ['id'],
+          join: { table: orders, alias: 'o', on: ['id', 'userId'] },
+          groupBy: { col: 'id' },
+          aggregates: [
+            {
+              fn: 'max',
+              arg: { case: [{ when: { active: true }, then: 1 }], else: 0 },
+              as: 'flag',
+            },
+          ],
+        }).sql,
+      ).toBe(
+        'SELECT "users"."id", ' +
+          'MAX(CASE WHEN "users"."active" = $1 THEN 1 ELSE 0 END) AS "flag" ' +
+          'FROM "users" INNER JOIN "orders" AS "o" ON "users"."id" = "o"."userId" ' +
+          'GROUP BY "users"."id"',
+      );
+    });
+
+    it('groups by a case beside a column', () => {
+      const minor = { case: [{ when: { age: { lt: 18 } }, then: 1 }], else: 0 };
+      expect(
+        buildSelect<Row>('users', pgDialect, {
+          columns: ['active'],
+          groupBy: [{ col: 'active' }, minor],
+          aggregates: [
+            // The grouped value itself, read back through an aggregate.
+            { fn: 'min', arg: minor, as: 'minor' },
+            { fn: 'count', arg: '*', as: 'n' },
+          ],
+        }),
+      ).toEqual({
+        sql:
+          'SELECT "active", ' +
+          'MIN(CASE WHEN "age" < $1 THEN 1 ELSE 0 END) AS "minor", ' +
+          'COUNT(*) AS "n" FROM "users" ' +
+          'GROUP BY "active", CASE WHEN "age" < $2 THEN 1 ELSE 0 END',
+        params: [18, 18],
+      });
+    });
+
+    it('leaves a case that reads no column out of GROUP BY', () => {
+      expect(
+        buildSelect<Row>('users', pgDialect, {
+          columns: ['active'],
+          groupBy: [
+            { col: 'active' },
+            { case: [{ when: { name: undefined }, then: 0 }], else: 1 },
+          ],
+        }).sql,
+      ).toBe('SELECT "active" FROM "users" GROUP BY "active"');
+    });
+  });
+
+  describe('validation', () => {
+    const orderBy = (expr: unknown) => () =>
+      buildSelect<Row>('users', pgDialect, { orderBy: expr as never });
+
+    it('rejects a case with no branches', () => {
+      expect(orderBy({ case: [] })).toThrow(
+        /'case' needs at least one \{ when, then \} branch/,
+      );
+      expect(orderBy({ case: 'name' })).toThrow(/needs at least one/);
+    });
+
+    it('rejects a branch that is not an object', () => {
+      expect(orderBy({ case: [null] })).toThrow(
+        /each 'case' branch must be a \{ when, then \} object/,
+      );
+    });
+
+    it('rejects a then or else that is not a finite number', () => {
+      const when = { active: true };
+      expect(
+        orderBy({ case: [{ when, then: '0; DROP TABLE users' }] }),
+      ).toThrow(/case 'then' must be a finite number \(got string\)/);
+      expect(orderBy({ case: [{ when }] })).toThrow(/got undefined/);
+      expect(orderBy({ case: [{ when, then: NaN }] })).toThrow(/got NaN/);
+      expect(orderBy({ case: [{ when, then: 0 }], else: Infinity })).toThrow(
+        /case 'else' must be a finite number \(got Infinity\)/,
+      );
+      expect(orderBy({ case: [{ when, then: 0 }], else: null })).toThrow(
+        /case 'else' must be a finite number \(got object\)/,
+      );
+    });
+  });
+});
+
 describe('buildSelect — groupBy', () => {
   type Order = { id: number; userId: number; total: number; status: string };
   const orders = stubDb<Order>('orders');

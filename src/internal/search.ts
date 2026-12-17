@@ -9,6 +9,10 @@ export type SearchSpecRuntime = {
   match?: unknown;
 };
 
+// The condition no row meets. Exported so a caller can tell a search that
+// tests no column from one that does.
+export const NO_MATCH = '1 = 0';
+
 const MATCHES = ['contains', 'prefix', 'exact', 'words'] as const;
 type Match = (typeof MATCHES)[number];
 
@@ -176,6 +180,6 @@ export function buildSearch(
     clauses.push(...numberPrefix());
   }
 
-  if (clauses.length === 0) return '1 = 0';
+  if (clauses.length === 0) return NO_MATCH;
   return clauses.length === 1 ? clauses[0]! : `(${clauses.join(' OR ')})`;
 }

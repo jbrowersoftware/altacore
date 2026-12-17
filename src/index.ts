@@ -10,6 +10,8 @@ export { createDbCore } from './core/dbCore.js';
 export type {
   Aggregate,
   AnyJoin,
+  CaseBranch,
+  CaseExpr,
   ColRef,
   CountOptions,
   CreateDbCoreOptions,

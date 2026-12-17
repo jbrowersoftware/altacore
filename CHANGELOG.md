@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - New public type export: `TableColumns`.
 - **`search` condition in `where`** — one term matched against several columns, for search boxes: `where: { search: { term, strings, numbers, match } }`. `match` is `contains` (default, `LIKE '%term%'`), `prefix` (`LIKE 'term%'`, and seekable integer ranges on number columns), `exact`, or `words`, which uses the engine's full-text index (`CONTAINS` on SQL Server, `MATCH … AGAINST` on MySQL, `to_tsvector @@ to_tsquery` on PostgreSQL) so a multi-column search stays fast on a large table. Wildcards in the term are escaped per dialect, matching ignores case, a blank term adds no condition, and `strings` / `numbers` are typed to columns of that kind. It composes inside `and` / `or` and `exists` sub-filters. `words` needs a full-text index you create; see the README for the DDL per engine.
 - New public type exports: `SearchSpec`, `SearchMatch`.
+- **`case` expression** — order by something other than a column. `{ case: [{ when, then }, …], else }` renders `CASE WHEN … THEN n … ELSE n END`: each `when` is a `where` over the outer table (operators, `and` / `or`, `exists`, `search`), and `then` / `else` are numbers. It is accepted wherever an `Expr` is: in `orderBy` it ranks rows (search results with the closest matches first), and as an aggregate arg it counts or sums only the rows meeting a condition (`SUM(CASE WHEN … THEN 1 ELSE 0 END)`); it also works in `groupBy` and keyset keys.
+  - `then` / `else` are written into the SQL as numeric literals, not bound, so every engine types the result as a number (PostgreSQL would type an all-parameter `CASE` as text). Anything but a finite number throws.
+  - A `when` with nothing to test (a blank search term, an `undefined` value) is true for every row, as in `where`. A `case` left with no condition on a column is omitted from `ORDER BY` and `GROUP BY`, where SQL Server rejects an expression that names no column; a ranked search therefore runs unchanged with an empty search box.
+  - With `join` and `limit` / `offset`, the pagination subquery computes the expression once into a column of its own (`_altacore_ord0`, …) and the outer query sorts by that column. The column is removed from the returned rows.
+  - `min` / `max` over a `case` are typed `number` and coerced like `count` / `sum` / `avg`.
+- New public type exports: `CaseExpr`, `CaseBranch`.
 
 ### Fixed
 
@@ -24,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`update` and `delete` throw when `where` holds an `undefined` value**, at any depth (including `and` / `or` branches and `exists` sub-filters). The condition used to be dropped, so `where: { orderId: 7, lineNo: undefined }` wrote every line of order 7. `select` and `count` are unchanged and still skip `undefined` values. Code that relied on a write ignoring an `undefined` condition must leave the key out instead.
 - **`DriverFactory` returns `Promise<Driver>`** (was `Driver`), because a factory now awaits the import of its package. Type-only; no public function accepts a `DriverFactory`.
 - **`search` is now a reserved key in `where`**, alongside `and`, `or`, `exists` and `notExists`. A column literally named `search` can no longer be filtered through the property syntax.
+- **`Expr` has a third member, `CaseExpr`** (and with it `OrderBy`, keyset keys and aggregate args). Code that only builds these values is unaffected; code that narrows an `Expr` by hand must handle the new member.
 - **`SqlDialect` gains four required members** used by `search`: `likeOperator`, `likeExtraWildcards`, `castToText` and `fullText`. The three built-in dialects are unaffected; a hand-built `SqlDialect` must add them.
 
 ## [0.2.1] - 2026-08-17

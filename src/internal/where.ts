@@ -1,5 +1,5 @@
 import type { Where } from '../core/dbCore.js';
-import { buildSearch, type SearchSpecRuntime } from './search.js';
+import { buildSearch, NO_MATCH, type SearchSpecRuntime } from './search.js';
 
 export type SqlDialect = {
   // Render the placeholder for a 1-based parameter index.
@@ -89,7 +89,17 @@ function isOperatorObject(value: unknown): value is Record<string, unknown> {
   );
 }
 
-type BuildOutput = WhereSql & { partCount: number };
+// The two conditions that name no column. `1 = 0` is shared with search.ts.
+const ALWAYS_TRUE = '1 = 1';
+
+type BuildOutput = WhereSql & {
+  partCount: number;
+  // Whether the SQL names a column or holds a subquery. False for an empty
+  // condition and for one made only of `1 = 0` / `1 = 1` (an empty
+  // `in`/`nin`, a search no listed column can satisfy): such a condition
+  // has the same answer for every row. See renderExpr's `constant`.
+  readsRow: boolean;
+};
 
 // Mutable counter so every EXISTS subquery (including nested ones across the
 // whole where tree) gets a unique `_exN` alias.
@@ -107,10 +117,11 @@ function buildInternal<T>(
   outerTable: string | undefined,
   existsCtx: ExistsCtx,
 ): BuildOutput {
-  if (!where) return { sql: '', params: [], partCount: 0 };
+  if (!where) return { sql: '', params: [], partCount: 0, readsRow: false };
 
   const parts: string[] = [];
   const params: unknown[] = [];
+  let readsRow = false;
 
   const addParam = (value: unknown): string => {
     params.push(value);
@@ -139,6 +150,7 @@ function buildInternal<T>(
           existsCtx,
         );
         if (!sub.sql) continue;
+        if (sub.readsRow) readsRow = true;
         params.push(...sub.params);
         // A branch that is itself a multi-part AND must be parenthesized
         // before being joined under a different operator.
@@ -159,7 +171,10 @@ function buildInternal<T>(
         prefix,
         addParam,
       );
-      if (sql) parts.push(sql);
+      if (sql) {
+        parts.push(sql);
+        if (sql !== NO_MATCH) readsRow = true;
+      }
       continue;
     }
 
@@ -176,6 +191,7 @@ function buildInternal<T>(
         );
         params.push(...r.params);
         parts.push(r.sql);
+        readsRow = true;
       }
       continue;
     }
@@ -208,9 +224,10 @@ function buildInternal<T>(
           }
           if (value.length === 0) {
             // SQL forbids `IN ()`. Preserve correct boolean semantics for an empty list.
-            parts.push(op === 'in' ? '1 = 0' : '1 = 1');
+            parts.push(op === 'in' ? NO_MATCH : ALWAYS_TRUE);
             continue;
           }
+          readsRow = true;
           const placeholders = (value as unknown[])
             .map((v) => addParam(v))
             .join(', ');
@@ -220,6 +237,7 @@ function buildInternal<T>(
           continue;
         }
 
+        readsRow = true;
         if ((op === 'eq' || op === 'ne') && value === null) {
           parts.push(`${col} IS ${op === 'eq' ? '' : 'NOT '}NULL`);
           continue;
@@ -230,6 +248,7 @@ function buildInternal<T>(
       continue;
     }
 
+    readsRow = true;
     if (condition === null) {
       parts.push(`${col} IS NULL`);
     } else {
@@ -237,7 +256,12 @@ function buildInternal<T>(
     }
   }
 
-  return { sql: parts.join(' AND '), params, partCount: parts.length };
+  return {
+    sql: parts.join(' AND '),
+    params,
+    partCount: parts.length,
+    readsRow,
+  };
 }
 
 export function buildWhere<T>(
@@ -402,14 +426,30 @@ function buildExists(
 // -----------------------------------------------------------------------------
 // Runtime shapes — the typed public surface (ColRef/Expr in dbCore.ts) narrows
 // these to the columns actually available; here we only need to read `col`,
-// the optional `alias`, and the `coalesce` tuple structurally.
+// the optional `alias`, the `coalesce` tuple and the `case` branches
+// structurally.
 
 // A bare `{ col }` ref resolves against `outerQualifier`; a `{ alias, col }`
 // ref ignores it and qualifies by its own alias (joins are always aliased).
 export type RefRuntime = { col: string; alias?: string };
+// `when` is a Where over the outer table; it is left untyped here and handed
+// to the where builder as is.
+export type CaseRuntime = {
+  case: readonly { when?: unknown; then: unknown }[];
+  else?: unknown;
+};
 export type ExprRuntime =
   | RefRuntime
-  | { coalesce: readonly [RefRuntime, unknown] };
+  | { coalesce: readonly [RefRuntime, unknown] }
+  | CaseRuntime;
+
+// An expression as SQL. `constant` is true when the SQL names no column and
+// holds no subquery, so it has one value for every row. Only a `case` can be:
+// its conditions come from a `where`, and a condition with nothing to test (a
+// blank search term, an undefined value, an empty `in`) names no column.
+// Callers building ORDER BY and GROUP BY leave a constant out: it would sort
+// or group nothing, and SQL Server rejects such an expression in both.
+export type RenderedExpr = { sql: string; constant: boolean };
 
 export function renderRef(
   ref: RefRuntime,
@@ -427,22 +467,106 @@ function isCoalesce(
   return typeof expr === 'object' && expr !== null && 'coalesce' in expr;
 }
 
+function isCase(expr: ExprRuntime): expr is CaseRuntime {
+  return typeof expr === 'object' && expr !== null && 'case' in expr;
+}
+
+// A `then`/`else` value as a SQL literal. Written into the statement, not
+// bound: a CASE whose results are all parameters has no type of its own, and
+// PostgreSQL then settles on text, which sorts 10 before 2 and cannot be
+// summed. Only a finite number gets through, so nothing here can carry SQL.
+function caseNumber(value: unknown, key: 'then' | 'else'): string {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    const got = typeof value === 'number' ? String(value) : typeof value;
+    throw new TypeError(
+      `altacore: case '${key}' must be a finite number (got ${got}).`,
+    );
+  }
+  return String(value);
+}
+
+// CASE WHEN <when> THEN <n> … [ELSE <n>] END. Each `when` is built by the
+// where builder, so it takes everything a `where` does. A `when` that builds
+// to nothing is true for every row, as it would be in a `where`.
+function renderCase(
+  expr: CaseRuntime,
+  dialect: SqlDialect,
+  outerQualifier: string | undefined,
+  params: unknown[],
+  offset: number,
+  outerTable: string | undefined,
+): RenderedExpr {
+  const branches: unknown = expr.case;
+  if (!Array.isArray(branches) || branches.length === 0) {
+    throw new TypeError(
+      `altacore: 'case' needs at least one { when, then } branch.`,
+    );
+  }
+
+  // One counter for the whole expression, so EXISTS subqueries in different
+  // branches get different aliases.
+  const existsCtx: ExistsCtx = { n: 0 };
+  let constant = true;
+  let sql = 'CASE';
+  for (const branch of branches as readonly unknown[]) {
+    if (branch === null || typeof branch !== 'object') {
+      throw new TypeError(
+        `altacore: each 'case' branch must be a { when, then } object.`,
+      );
+    }
+    const { when, then } = branch as CaseRuntime['case'][number];
+    const result = caseNumber(then, 'then');
+    const condition = buildInternal(
+      when as Where<unknown> | undefined,
+      dialect,
+      offset + params.length,
+      outerQualifier,
+      outerTable,
+      existsCtx,
+    );
+    params.push(...condition.params);
+    if (condition.readsRow) constant = false;
+    sql += ` WHEN ${condition.sql || ALWAYS_TRUE} THEN ${result}`;
+  }
+  if (expr.else !== undefined) sql += ` ELSE ${caseNumber(expr.else, 'else')}`;
+  return { sql: `${sql} END`, constant };
+}
+
 // Render an expression to SQL, pushing any bound params onto `params`.
 // Placeholder numbering continues from `offset + params.length` so an
 // expression can be appended after an existing parameter list (WHERE, ON, …).
-// COALESCE is standard SQL across pg/mysql/mssql, so no per-dialect branch.
+// COALESCE and CASE are standard SQL across pg/mysql/mssql, so no per-dialect
+// branch.
+//
+// `outerTable` matters only to a `case`: it names the table an EXISTS inside
+// a `when` correlates with. It defaults to `outerQualifier`; pass it on the
+// single-table path, where `outerQualifier` is undefined (see buildWhere).
 export function renderExpr(
   expr: ExprRuntime,
   dialect: SqlDialect,
   outerQualifier: string | undefined,
   params: unknown[],
   offset: number,
-): string {
+  outerTable?: string,
+): RenderedExpr {
+  if (isCase(expr)) {
+    return renderCase(
+      expr,
+      dialect,
+      outerQualifier,
+      params,
+      offset,
+      outerTable,
+    );
+  }
   if (isCoalesce(expr)) {
     const [ref, fallback] = expr.coalesce;
     params.push(fallback);
     const ph = dialect.placeholder(offset + params.length);
-    return `COALESCE(${renderRef(ref, dialect, outerQualifier)}, ${ph})`;
+    return {
+      sql: `COALESCE(${renderRef(ref, dialect, outerQualifier)}, ${ph})`,
+      constant: false,
+    };
   }
-  return renderRef(expr, dialect, outerQualifier);
+  return { sql: renderRef(expr, dialect, outerQualifier), constant: false };
 }

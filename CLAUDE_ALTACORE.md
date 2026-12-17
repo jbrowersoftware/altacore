@@ -250,6 +250,7 @@ Semantics:
 - `{ col: 'age' }` — outer-table column
 - `{ alias: 'o', col: 'total' }` — joined column, type-checked against the call's joins; may target **any** joined column, even unprojected ones
 - `{ coalesce: [ref, fallback] }` — portable `COALESCE(col, fallback)` for nullable columns, usable anywhere a ref is
+- `{ case: [{ when, then }, …], else? }` — `CASE WHEN … THEN n … ELSE n END`: a number per row from the first `when` it meets, usable anywhere a ref is
 
 ```ts
 orderBy: [
@@ -257,6 +258,45 @@ orderBy: [
   { coalesce: [{ col: 'bio' }, ''] }, // direction defaults 'asc'
 ];
 ```
+
+### `case` (order by a rank, conditional aggregates)
+
+There is no raw-SQL `orderBy`. To order by something a column does not hold, rank the rows with `case` and sort by the rank:
+
+```ts
+// Search results, closest first: name starts with the term, then name
+// contains it, then rows that matched on another column.
+orderBy: [
+  {
+    case: [
+      {
+        when: { search: { term, strings: ['name'], match: 'prefix' } },
+        then: 0,
+      },
+      { when: { search: { term, strings: ['name'] } }, then: 1 },
+    ],
+    else: 2,
+  },
+  { col: 'name' },
+  { col: 'id' },
+];
+
+// Count only the rows meeting a condition
+aggregates: [
+  {
+    fn: 'sum',
+    arg: { case: [{ when: { status: 'overdue' }, then: 1 }], else: 0 },
+    as: 'overdue',
+  },
+];
+```
+
+- `when` is a `Where<T>` over the **outer table** (operators, `and`/`or`, `exists`, `search`); it cannot test a joined column.
+- `then` / `else` are **numbers** (inlined as SQL literals, never strings or column refs).
+- Pass `else` when ordering: without it unmatched rows get `NULL`, which sorts last on pg and first on mysql/mssql.
+- A `when` with nothing to test (blank search term, `undefined` value) is true for every row, as in `where`. A `case` left with no condition on a column is dropped from `orderBy`/`groupBy`, so the same call works with an empty search box.
+- With `join` + `limit`/`offset`, a `case` entry does take part in choosing the page (it reads only the outer table).
+- MSSQL: `exists` inside a `when` works in `orderBy` only (no subqueries in `GROUP BY` or aggregate args); don't put `match: 'words'` in a `when`.
 
 MSSQL note: `limit`/`offset` without `orderBy` gets a synthetic `ORDER BY (SELECT NULL)` — pagination order is then engine-chosen. Supply an explicit `orderBy` for stable pages.
 
@@ -275,7 +315,7 @@ Aggregates (each `as` becomes a typed result key):
 
 - `{ fn: 'count', arg: '*' | ref, distinct?: true, as }` → `number`
 - `{ fn: 'sum' | 'avg', arg: ref, as }` → `number`
-- `{ fn: 'min' | 'max', arg: ref, as }` → the column's type (plain outer-column arg; `unknown` otherwise)
+- `{ fn: 'min' | 'max', arg: ref, as }` → the column's type (plain outer-column arg; `number` over a `case`; `unknown` otherwise)
 - `{ fn: 'stringAgg', arg: ref, separator: ', ', as }` → `string` (STRING_AGG on pg/mssql, GROUP_CONCAT on mysql)
 
 An **aggregate-feeder join** may omit `select.columns` entirely — it projects nothing, needs no `GROUP BY` entry, contributes no nested key, and exists only so aggregates/refs can address it:
@@ -349,7 +389,7 @@ db.driver.dialect.placeholder(1); // '$1' / '?' / '@p1'
 ## Public exports
 
 Values: `createDatabase`, `createDbCore`, `VERSION`.
-Types: `Database`, `DatabaseConfig`, `DatabaseDriver`, `PoolConfig`, `DbCore`, `CreateDbCoreOptions`, `HydrationRelation`, `HydrationSpec`, `TableColumns`, `SelectOptions`, `CountOptions`, `UpdateOptions`, `DeleteOptions`, `Where`, `WhereCondition`, `WhereOperators`, `ExistsSpec`, `SearchSpec`, `SearchMatch`, `ColRef`, `Expr`, `OrderBy`, `Keyset`, `KeysetKey`, `Aggregate`, `JoinType`, `OnPair`, `OnSpec`, `JoinSelect`, `JoinSpec`, `AnyJoin`, `SelectFn`, `SelectWithCountFn`, `Driver`, `DriverFactory`, `QueryResult`.
+Types: `Database`, `DatabaseConfig`, `DatabaseDriver`, `PoolConfig`, `DbCore`, `CreateDbCoreOptions`, `HydrationRelation`, `HydrationSpec`, `TableColumns`, `SelectOptions`, `CountOptions`, `UpdateOptions`, `DeleteOptions`, `Where`, `WhereCondition`, `WhereOperators`, `ExistsSpec`, `SearchSpec`, `SearchMatch`, `ColRef`, `Expr`, `CaseExpr`, `CaseBranch`, `OrderBy`, `Keyset`, `KeysetKey`, `Aggregate`, `JoinType`, `OnPair`, `OnSpec`, `JoinSelect`, `JoinSpec`, `AnyJoin`, `SelectFn`, `SelectWithCountFn`, `Driver`, `DriverFactory`, `QueryResult`.
 
 Anything not in that list is internal and may change without a major bump. Do not mock `DbCore<T>` by hand-rolling partial objects — the shape includes `tableName` and `selectWithCount`; prefer building through `createDbCore` or typing mocks against `DbCore<T>` so additions surface as type errors.
 
@@ -370,3 +410,4 @@ Anything not in that list is internal and may change without a major bump. Do no
 13. `update` / `delete` throw on an `undefined` value in `where`; `select` / `count` skip it. Check a key is defined before writing by it.
 14. MySQL / MSSQL: a row key that differs from its column by case reads back `undefined` unless the core declares `columns`.
 15. Search boxes go through `where.search`; `match: 'contains'` scans the table, `'words'` needs a full-text index.
+16. Ordering by a rank (or any non-column order) is a `case` expression in `orderBy`, not raw SQL; give it an `else`.

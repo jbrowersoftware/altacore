@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import type { DbCore } from '../core/dbCore.js';
 import { mssqlDialect, mysqlDialect, pgDialect } from './dialect.js';
-import { assertWhereDefined, buildWhere } from './where.js';
+import {
+  assertWhereDefined,
+  buildWhere,
+  renderExpr,
+  type ExprRuntime,
+} from './where.js';
 
 const pg = pgDialect;
 const mysql = mysqlDialect;
@@ -453,5 +458,161 @@ describe('assertWhereDefined — search', () => {
           `(refusing to ignore the condition on a write).`,
       );
     }
+  });
+});
+
+describe('renderExpr', () => {
+  const orders = { tableName: 'orders' } as DbCore<{ userId: number }>;
+  // Renders against pg with two params already bound ahead of it.
+  const render = (expr: ExprRuntime, qualifier?: string, table?: string) => {
+    const params: unknown[] = [];
+    const out = renderExpr(expr, pg, qualifier, params, 2, table);
+    return { ...out, params };
+  };
+
+  it('renders a column ref and a COALESCE, neither constant', () => {
+    expect(render({ col: 'name' })).toEqual({
+      sql: '"name"',
+      constant: false,
+      params: [],
+    });
+    expect(render({ coalesce: [{ alias: 'o', col: 'total' }, 0] })).toEqual({
+      sql: 'COALESCE("o"."total", $3)',
+      constant: false,
+      params: [0],
+    });
+  });
+
+  it('renders a case, numbering params across its branches', () => {
+    expect(
+      render(
+        {
+          case: [
+            { when: { name: 'a', age: { gt: 1 } }, then: 0 },
+            { when: { or: [{ name: 'b' }, { bio: null }] }, then: 1 },
+          ],
+          else: 2,
+        },
+        'u',
+      ),
+    ).toEqual({
+      sql:
+        'CASE WHEN "u"."name" = $3 AND "u"."age" > $4 THEN 0 ' +
+        'WHEN ("u"."name" = $5 OR "u"."bio" IS NULL) THEN 1 ELSE 2 END',
+      constant: false,
+      params: ['a', 1, 'b'],
+    });
+  });
+
+  it('is constant when no when names a column', () => {
+    // Nothing to test, a blank search term, an empty in/nin, a search no
+    // listed column can satisfy, and groups made only of those.
+    const constants: ExprRuntime[] = [
+      { case: [{ when: {}, then: 0 }] },
+      { case: [{ then: 0 }] },
+      { case: [{ when: { name: undefined }, then: 0 }] },
+      {
+        case: [{ when: { search: { term: ' ', strings: ['name'] } }, then: 0 }],
+      },
+      { case: [{ when: { id: { in: [] } }, then: 0 }], else: 1 },
+      { case: [{ when: { id: { nin: [] } }, then: 0 }], else: 1 },
+      {
+        case: [
+          {
+            when: { search: { term: 'abc', numbers: ['id'], match: 'prefix' } },
+            then: 0,
+          },
+        ],
+      },
+      {
+        case: [
+          { when: { or: [{ id: { in: [] } }, { and: [{}] }] }, then: 0 },
+          { when: { and: [{ id: { nin: [] } }] }, then: 1 },
+        ],
+      },
+    ];
+    for (const expr of constants) {
+      expect(render(expr).constant, JSON.stringify(expr)).toBe(true);
+    }
+    expect(render(constants[0]!).sql).toBe('CASE WHEN 1 = 1 THEN 0 END');
+    expect(render(constants[4]!).sql).toBe('CASE WHEN 1 = 0 THEN 0 ELSE 1 END');
+  });
+
+  it('is not constant once any when reads the row', () => {
+    const reading: ExprRuntime[] = [
+      { case: [{ when: { name: 'a' }, then: 0 }] },
+      { case: [{ when: { bio: null }, then: 0 }] },
+      { case: [{ when: { bio: { ne: null } }, then: 0 }] },
+      { case: [{ when: { id: { in: [1] } }, then: 0 }] },
+      {
+        case: [{ when: { search: { term: 'a', strings: ['name'] } }, then: 0 }],
+      },
+      {
+        case: [
+          {
+            when: { exists: { table: orders, on: ['id', 'userId'] } },
+            then: 0,
+          },
+        ],
+      },
+      {
+        case: [{ when: { or: [{ id: { in: [] } }, { name: 'a' }] }, then: 0 }],
+      },
+      {
+        case: [
+          { when: {}, then: 0 },
+          { when: { name: 'a' }, then: 1 },
+        ],
+      },
+    ];
+    for (const expr of reading) {
+      expect(render(expr).constant, JSON.stringify(expr)).toBe(false);
+    }
+  });
+
+  it('correlates an EXISTS with the qualifier, or with the table when given', () => {
+    const expr: ExprRuntime = {
+      case: [
+        { when: { exists: { table: orders, on: ['id', 'userId'] } }, then: 0 },
+      ],
+    };
+    expect(render(expr, 'page').sql).toBe(
+      'CASE WHEN EXISTS (SELECT 1 FROM "orders" AS "_ex0" ' +
+        'WHERE "_ex0"."userId" = "page"."id") THEN 0 END',
+    );
+    expect(render(expr, undefined, 'users').sql).toBe(
+      'CASE WHEN EXISTS (SELECT 1 FROM "orders" AS "_ex0" ' +
+        'WHERE "_ex0"."userId" = "users"."id") THEN 0 END',
+    );
+  });
+
+  it('builds a full-text when per dialect', () => {
+    const params: unknown[] = [];
+    const out = renderExpr(
+      {
+        case: [
+          {
+            when: {
+              search: {
+                term: 'jo smi',
+                strings: ['first', 'last'],
+                match: 'words',
+              },
+            },
+            then: 0,
+          },
+        ],
+        else: 1,
+      },
+      mssqlDialect,
+      undefined,
+      params,
+      0,
+    );
+    expect(out.sql).toBe(
+      'CASE WHEN (CONTAINS(([first], [last]), @p1) AND ' +
+        'CONTAINS(([first], [last]), @p2)) THEN 0 ELSE 1 END',
+    );
+    expect(params).toEqual(['"jo*"', '"smi*"']);
   });
 });

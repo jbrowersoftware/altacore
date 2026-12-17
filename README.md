@@ -370,7 +370,7 @@ ORDER BY "page"."id" ASC
 
 The inner subquery drives the pagination; the outer `ORDER BY` keeps result rows in the same outer order after the join's row expansion. For LEFT/FULL joins, each of the 10 outer rows appears once (with or without joined data). For INNER joins, outer rows whose join doesn't match are filtered, so a page may contain fewer than 10 outer rows.
 
-`orderBy` may reference a joined alias here, but only on the **outer** ordering — the alias doesn't exist inside the pagination subquery, so an alias-qualified entry is dropped from the inner `ORDER BY` (it can't influence which outer rows land on the page). If you need the page **selection** itself ordered by a joined column (a cross-table cursor), use [keyset pagination](#keyset-cursor-pagination), which emits one flat join and seeks across both tables at once.
+`orderBy` may reference a joined alias here, but only on the **outer** ordering — the alias doesn't exist inside the pagination subquery, so an alias-qualified entry is dropped from the inner `ORDER BY` (it can't influence which outer rows land on the page). If you need the page **selection** itself ordered by a joined column (a cross-table cursor), use [keyset pagination](#keyset-cursor-pagination), which emits one flat join and seeks across both tables at once. A [`case`](#case-a-number-from-conditions) entry reads the outer table alone, so it does take part in choosing the page.
 
 #### `count` with joins
 
@@ -446,7 +446,7 @@ How it works:
 
 ### Column references and expressions
 
-Several options (`orderBy`, `groupBy`, keyset keys, aggregate args) accept a **column reference** rather than a bare column name. A reference is one of:
+Several options (`orderBy`, `groupBy`, keyset keys, aggregate args) accept a **column reference** rather than a bare column name, or an expression built on one (`coalesce`, `case`). A reference is one of:
 
 - `{ col: 'age' }` — a column on the outer table.
 - `{ alias: 'o', col: 'total' }` — a column on a joined alias. The alias and column are type-checked against the joins on the same call, and may target **any** column of the joined table — even one that isn't projected.
@@ -462,9 +462,30 @@ Anywhere a reference is accepted you can also use a **`COALESCE` expression** fo
 } // COALESCE("o"."total", $n)
 ```
 
+#### `case`: a number from conditions
+
+A `case` expression gives each row a number according to the first condition the row meets. It is how to order by something other than a column (see [Ordering](#ordering)), and how to count or sum only the rows that meet a condition (see [Grouping and aggregates](#grouping-and-aggregates)).
+
+```ts
+{
+  case: [
+    { when: { status: 'overdue' }, then: 0 }, // the first branch a row meets wins
+    { when: { balance: { gt: 0 } }, then: 1 },
+  ],
+  else: 2,
+}
+// CASE WHEN "status" = $1 THEN 0 WHEN "balance" > $2 THEN 1 ELSE 2 END
+```
+
+- **`when` is a `where`** over the outer table, and takes everything `where` does: operators, `and` / `or`, `exists`, `search`. Like `where`, it cannot test a joined column.
+- **`then` and `else` are numbers.** They are written into the SQL as literals, so every engine types the result as a number.
+- **Pass `else` when ordering.** Without it, a row that meets no branch gets `NULL`, and engines place `NULL` at different ends of a sort: last in ascending order on PostgreSQL, first on MySQL and SQL Server.
+- **A `when` with nothing to test is true for every row**, as an empty `where` is. That is what a blank search term or an `undefined` value leaves. When no `when` in the expression tests a column any more, it has one value for every row, and `orderBy` and `groupBy` leave it out (SQL Server rejects such an expression in both).
+- **SQL Server is stricter about what goes inside.** A `when` holding `exists` works in `orderBy` but not in `groupBy` or an aggregate arg, where it does not allow a subquery. Its documentation allows the full-text predicate behind `match: 'words'` only in `WHERE` and `HAVING`, so give a `when` one of the other match modes there.
+
 ### Grouping and aggregates
 
-`groupBy` takes one reference or an array; `aggregates` adds computed output columns. Each aggregate names a result key with `as`, and the return type gains that key — typed `number` for `count` / `sum` / `avg`, `string` for `stringAgg`, and the source column's type for `min` / `max`.
+`groupBy` takes one reference or an array; `aggregates` adds computed output columns. Each aggregate names a result key with `as`, and the return type gains that key — typed `number` for `count` / `sum` / `avg`, `string` for `stringAgg`, and the source column's type for `min` / `max` (`number` over a `case`).
 
 ```ts
 // Count active users per status
@@ -495,6 +516,26 @@ const deficienciesPerLocation = await locations.select({
   ],
 });
 // COUNT(DISTINCT "d"."id") AS "count" ... GROUP BY "locations"."id"
+```
+
+An aggregate over a [`case`](#case-a-number-from-conditions) counts or sums only the rows that meet a condition, so one query can return several such totals side by side:
+
+```ts
+// Per customer: how many invoices, and how many of them are overdue
+const totals = await invoices.select({
+  columns: ['customerId'],
+  groupBy: { col: 'customerId' },
+  aggregates: [
+    { fn: 'count', arg: '*', as: 'invoices' },
+    {
+      fn: 'sum',
+      arg: { case: [{ when: { status: 'overdue' }, then: 1 }], else: 0 },
+      as: 'overdue',
+    },
+  ],
+});
+// rows: Array<{ customerId: number; invoices: number; overdue: number }>
+// SUM(CASE WHEN "status" = $1 THEN 1 ELSE 0 END) AS "overdue"
 ```
 
 A join can exist **purely to feed an aggregate**: omit its `select.columns` and it projects nothing (so it needn't appear in `GROUP BY`), contributing no nested key to the result row.
@@ -747,6 +788,42 @@ orderBy: [
 ```
 
 For cursor-style pagination, prefer [keyset pagination](#keyset-cursor-pagination), which derives a matching `ORDER BY` from the same keys.
+
+#### Ordering by a rank
+
+To order by something a column does not hold, rank the rows with a [`case` expression](#case-a-number-from-conditions) and sort by the rank. The usual case is a search box that lists the closest matches first:
+
+```ts
+// Names that start with the term, then names that contain it, then the
+// rows that matched on another column. Ties fall through to the name.
+await customers.select({
+  where: { search: { term, strings: ['name', 'city'] } },
+  orderBy: [
+    {
+      case: [
+        {
+          when: { search: { term, strings: ['name'], match: 'prefix' } },
+          then: 0,
+        },
+        { when: { search: { term, strings: ['name'] } }, then: 1 },
+      ],
+      else: 2,
+    },
+    { col: 'name' },
+    { col: 'id' },
+  ],
+  limit: 25,
+});
+```
+
+```sql
+ORDER BY CASE WHEN "name" ILIKE $3 ESCAPE '!' THEN 0
+              WHEN "name" ILIKE $4 ESCAPE '!' THEN 1
+              ELSE 2 END ASC,
+         "name" ASC, "id" ASC
+```
+
+With a blank `term` the rank has nothing to test and is left out, so the same call lists every row by name. The rank is computed only for the rows `where` leaves, and all of those rows are sorted before `limit` applies. It is the `where` that decides whether an index is used, so narrow the rows there.
 
 When you `orderBy` on MSSQL with `limit`/`offset`, your ordering is used directly. Without `orderBy`, MSSQL still requires _some_ ordering for `OFFSET/FETCH` — Altacore inserts a synthetic `ORDER BY (SELECT NULL)`, which means rows come back in whatever order the engine chose. If you care about pagination stability, supply an explicit `orderBy`.
 

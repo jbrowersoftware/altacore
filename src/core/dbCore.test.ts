@@ -1163,3 +1163,236 @@ describe('search', () => {
     ).rejects.toThrow(/unknown search match "fuzzy"/);
   });
 });
+
+describe('case expressions', () => {
+  type Customer = {
+    id: number;
+    name: string;
+    city: string | null;
+    balance: number;
+    active: boolean;
+  };
+  type Invoice = { id: number; customerId: number; total: number };
+
+  // Names that start with the term first, names that hold it next.
+  const rank = (term: string | undefined) =>
+    ({
+      case: [
+        {
+          when: { search: { term, strings: ['name'], match: 'prefix' } },
+          then: 0,
+        },
+        { when: { search: { term, strings: ['name', 'city'] } }, then: 1 },
+      ],
+      else: 2,
+    }) as const;
+
+  it('select() orders a search by rank', async () => {
+    const { db, calls } = makeFakeDb([], 0, mssqlDialect, 'mssql');
+    const customers = createDbCore<Customer>(db, 'Customer');
+
+    await customers.select({
+      where: {
+        active: true,
+        search: { term: 'jo', strings: ['name', 'city'] },
+      },
+      orderBy: [rank('jo'), { col: 'name' }, { col: 'id' }],
+      limit: 25,
+    });
+
+    expect(calls[0]?.sql).toBe(
+      'SELECT * FROM [Customer] WHERE [active] = @p1 AND ' +
+        "([name] LIKE @p2 ESCAPE '!' OR [city] LIKE @p3 ESCAPE '!') " +
+        "ORDER BY CASE WHEN [name] LIKE @p4 ESCAPE '!' THEN 0 " +
+        "WHEN ([name] LIKE @p5 ESCAPE '!' OR [city] LIKE @p6 ESCAPE '!') " +
+        'THEN 1 ELSE 2 END ASC, [name] ASC, [id] ASC ' +
+        'OFFSET 0 ROWS FETCH NEXT 25 ROWS ONLY',
+    );
+    expect(calls[0]?.params).toEqual([
+      true,
+      '%jo%',
+      '%jo%',
+      'jo%',
+      '%jo%',
+      '%jo%',
+    ]);
+  });
+
+  it('select() with no term orders by the remaining entries alone', async () => {
+    const { db, calls } = makeFakeDb([], 0, mssqlDialect, 'mssql');
+    const customers = createDbCore<Customer>(db, 'Customer');
+
+    await customers.select({
+      where: { search: { term: undefined, strings: ['name', 'city'] } },
+      orderBy: [rank(undefined), { col: 'name' }],
+      limit: 25,
+    });
+
+    expect(calls[0]).toEqual({
+      sql: 'SELECT * FROM [Customer] ORDER BY [name] ASC OFFSET 0 ROWS FETCH NEXT 25 ROWS ONLY',
+      params: [],
+    });
+  });
+
+  it('removes the computed order column from paginated-join rows', async () => {
+    const { db, calls } = makeFakeDb([
+      { id: 1, name: 'Jo', _altacore_ord0: 0, 'i.total': 5 },
+      { id: 2, name: 'Major', _altacore_ord0: 1, 'i.total': 7 },
+    ]);
+    const customers = createDbCore<Customer>(db, 'customer');
+    const invoices = createDbCore<Invoice>(db, 'invoice');
+
+    const rows = await customers.select({
+      join: {
+        table: invoices,
+        alias: 'i',
+        on: ['id', 'customerId'],
+        select: { columns: ['total'] },
+      },
+      orderBy: [rank('jo'), { col: 'id' }],
+      limit: 10,
+    });
+
+    expect(calls[0]?.sql).toContain('AS "_altacore_ord0" FROM "customer"');
+    expect(calls[0]?.sql).toContain('ORDER BY "page"."_altacore_ord0" ASC');
+    expect(rows).toEqual([
+      { id: 1, name: 'Jo', i: { total: 5 } },
+      { id: 2, name: 'Major', i: { total: 7 } },
+    ]);
+  });
+
+  it('keeps the computed column inside the subquery when columns are declared', async () => {
+    const { db, calls } = makeFakeDb([]);
+    const customers = createDbCore<Customer>(db, 'customer', {
+      columns: {
+        id: true,
+        name: true,
+        city: true,
+        balance: true,
+        active: true,
+      },
+    });
+    const invoices = createDbCore<Invoice>(db, 'invoice');
+
+    await customers.select({
+      columns: ['id'],
+      join: {
+        table: invoices,
+        alias: 'i',
+        on: ['id', 'customerId'],
+        select: { columns: ['total'] },
+      },
+      orderBy: rank('jo'),
+      limit: 10,
+    });
+
+    expect(
+      calls[0]?.sql.startsWith(
+        'SELECT "page"."id" AS "id", "i"."total" AS "i.total" FROM (SELECT *, CASE ',
+      ),
+    ).toBe(true);
+  });
+
+  it('counts and sums the rows meeting a condition, as numbers', async () => {
+    // pg hands SUM back as a string, and MAX of a fractional CASE too.
+    const { db, calls } = makeFakeDb([
+      { active: true, overdue: '3', anyBig: '1.5', n: '9' },
+    ]);
+    const customers = createDbCore<Customer>(db, 'customer');
+
+    const rows = await customers.select({
+      columns: ['active'],
+      groupBy: { col: 'active' },
+      aggregates: [
+        {
+          fn: 'sum',
+          arg: { case: [{ when: { balance: { gt: 0 } }, then: 1 }], else: 0 },
+          as: 'overdue',
+        },
+        {
+          fn: 'max',
+          arg: {
+            case: [{ when: { balance: { gt: 1000 } }, then: 1.5 }],
+            else: 0,
+          },
+          as: 'anyBig',
+        },
+        { fn: 'count', arg: '*', as: 'n' },
+      ],
+    });
+
+    expect(calls[0]).toEqual({
+      sql:
+        'SELECT "active", ' +
+        'SUM(CASE WHEN "balance" > $1 THEN 1 ELSE 0 END) AS "overdue", ' +
+        'MAX(CASE WHEN "balance" > $2 THEN 1.5 ELSE 0 END) AS "anyBig", ' +
+        'COUNT(*) AS "n" FROM "customer" GROUP BY "active"',
+      params: [0, 1000],
+    });
+    expect(rows).toEqual([{ active: true, overdue: 3, anyBig: 1.5, n: 9 }]);
+    // Type-level: each is a number on the row.
+    const first = rows[0]!;
+    const total: number = first.overdue + first.anyBig + first.n;
+    expect(total).toBe(13.5);
+  });
+
+  it('types when to the table and then/else to numbers (type-level)', async () => {
+    const { db } = makeFakeDb([]);
+    const customers = createDbCore<Customer>(db, 'customer');
+    const invoices = createDbCore<Invoice>(db, 'invoice');
+    const when = { active: true } as const;
+
+    // Everything a where takes, in every place an expression goes.
+    await customers.select({
+      orderBy: {
+        case: [
+          { when: { city: null, balance: { gte: 0 } }, then: 0 },
+          { when: { or: [{ name: { like: 'A%' } }, when] }, then: 1 },
+          {
+            when: { exists: { table: invoices, on: ['id', 'customerId'] } },
+            then: 2,
+          },
+        ],
+        else: 3,
+        direction: 'desc',
+      },
+      groupBy: { case: [{ when, then: 0 }] },
+      keyset: {
+        keys: [{ expr: { case: [{ when, then: 0 }], else: 1 } }],
+        after: [0],
+      },
+    });
+
+    await expect(
+      customers.select({
+        // @ts-expect-error `then` must be a number
+        orderBy: { case: [{ when, then: 'first' }] },
+      }),
+    ).rejects.toThrow(/case 'then' must be a finite number/);
+
+    await expect(
+      customers.select({
+        // @ts-expect-error `else` must be a number
+        orderBy: { case: [{ when, then: 0 }], else: 'last' },
+      }),
+    ).rejects.toThrow(/case 'else' must be a finite number/);
+
+    await customers.select({
+      // @ts-expect-error `nmae` is not a column of the table
+      orderBy: { case: [{ when: { nmae: 'x' }, then: 0 }] },
+    });
+
+    // A when tests the outer table: a joined table's column is not there.
+    await customers.select({
+      columns: ['id'],
+      join: {
+        table: invoices,
+        alias: 'i',
+        on: ['id', 'customerId'],
+        select: { columns: ['total'] },
+      },
+      // @ts-expect-error `total` belongs to the joined table
+      orderBy: { case: [{ when: { total: { gt: 100 } }, then: 0 }] },
+    });
+  });
+});

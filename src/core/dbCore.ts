@@ -108,7 +108,8 @@ export type Where<T> = ColumnWhere<T> & {
 // empty map, so only outer-table refs are allowed — preserving single-table
 // behavior. A ColRef points at either an outer-table column (`{ col }`) or a
 // joined column (`{ alias, col }`); an Expr additionally allows a portable
-// COALESCE fallback, used for nullable-column ordering / keyset cursors.
+// COALESCE fallback, used for nullable-column ordering / keyset cursors, and
+// a CASE that turns conditions into a number (see CaseExpr).
 
 // `keyof EmptyAliasMap` is `never`, so the joined-ref branch of ColRef
 // collapses to `never` and only `{ col }` remains.
@@ -125,9 +126,35 @@ export type ColRef<T, M = EmptyAliasMap> =
       [A in keyof M]: { alias: A & string; col: keyof M[A] & string };
     }[keyof M];
 
+// A number chosen per row by the first condition the row meets:
+//
+//   CASE WHEN <when> THEN <then> [WHEN … THEN …] [ELSE <else>] END
+//
+// This is how to order by something other than a column: rank the rows and
+// sort by the rank (names that start with the term first, the rest after). As
+// an aggregate arg it counts or sums the rows meeting a condition.
+//
+// - `when` is a where over the outer table, with everything `where` takes
+//   (operators, and/or, exists, search). Like `where`, it cannot test a
+//   joined column.
+// - `then` and `else` are numbers. They are written into the SQL as
+//   literals, so every engine types the result as a number.
+// - Without `else`, a row that meets no branch gets NULL. Engines place NULL
+//   at different ends of a sort, so pass `else` when ordering.
+// - A `when` with nothing to test (a blank search term, an undefined value)
+//   is true for every row, as it would be in `where`. When that leaves a
+//   `case` with no condition that reads the row, it has one value for all of
+//   them, and `orderBy` / `groupBy` leave it out.
+export type CaseBranch<T> = { when: Where<T>; then: number };
+export type CaseExpr<T> = {
+  case: readonly CaseBranch<T>[];
+  else?: number;
+};
+
 export type Expr<T, M = EmptyAliasMap> =
   | ColRef<T, M>
-  | { coalesce: readonly [ColRef<T, M>, string | number | boolean] };
+  | { coalesce: readonly [ColRef<T, M>, string | number | boolean] }
+  | CaseExpr<T>;
 
 export type OrderBy<T, M = EmptyAliasMap> = Expr<T, M> & {
   direction?: 'asc' | 'desc';
@@ -291,16 +318,19 @@ export type AliasMapOf<J> = J extends readonly AnyJoin<any>[]
 
 // Output value type of one aggregate. count/sum/avg are numeric; min/max
 // preserve the column type for a plain outer-column arg (e.g. a Date stays a
-// Date), falling back to `unknown` for aliased/coalesced args we can't resolve.
+// Date), are numeric over a `case` (whose values are numbers), and fall back
+// to `unknown` for aliased/coalesced args we can't resolve.
 type AggValue<T, Item> = Item extends { fn: 'count' | 'sum' | 'avg' }
   ? number
   : Item extends { fn: 'stringAgg' }
     ? string
-    : Item extends { fn: 'min' | 'max'; arg: { col: infer C } }
-      ? C extends keyof T
-        ? T[C]
-        : unknown
-      : unknown;
+    : Item extends { fn: 'min' | 'max'; arg: { case: unknown } }
+      ? number
+      : Item extends { fn: 'min' | 'max'; arg: { col: infer C } }
+        ? C extends keyof T
+          ? T[C]
+          : unknown
+        : unknown;
 
 // Maps an aggregates tuple to `{ [as]: value }`. Empty tuple → identity (`{}`)
 // so the non-aggregated overloads keep returning exactly their row type.
@@ -557,15 +587,30 @@ export type DbCore<T, H = NoHydration> = {
 
 const NUMERIC_AGG_FNS: ReadonlySet<string> = new Set(['count', 'sum', 'avg']);
 
-// In place, coerce count/sum/avg outputs from driver-native strings (pg's
+// Whether an aggregate's output is typed `number` (see AggValue): count, sum
+// and avg always, min and max when taken over a `case`.
+function isNumericAggregate(agg: { fn: string; arg?: unknown }): boolean {
+  if (NUMERIC_AGG_FNS.has(agg.fn)) return true;
+  const { arg } = agg;
+  return (
+    (agg.fn === 'min' || agg.fn === 'max') &&
+    typeof arg === 'object' &&
+    arg !== null &&
+    'case' in arg
+  );
+}
+
+// In place, coerce numeric aggregate outputs from driver-native strings (pg's
 // bigint/numeric) to numbers. Aggregate `as` keys are top-level on every row
 // (joined or flat), so this runs after nesting.
 function coerceNumericAggregates(
   rows: Array<Record<string, unknown>>,
-  aggregates: ReadonlyArray<{ fn: string; as: string }> | undefined,
+  aggregates:
+    | ReadonlyArray<{ fn: string; arg?: unknown; as: string }>
+    | undefined,
 ): void {
   const numericKeys = (aggregates ?? [])
-    .filter((a) => NUMERIC_AGG_FNS.has(a.fn))
+    .filter(isNumericAggregate)
     .map((a) => a.as);
   if (numericKeys.length === 0) return;
   for (const row of rows) {
@@ -643,8 +688,16 @@ export function createDbCore<T, H = NoHydration>(
     if (joins && !options?.aggregates && !options?.groupBy) {
       assertJoinColumns(joins);
     }
-    const { sql, params } = buildSelect<T>(table, dialect, options);
+    const { sql, params, internalColumns } = buildSelect<T>(
+      table,
+      dialect,
+      options,
+    );
     const result = await driver.query<Record<string, unknown>>(sql, params);
+    // Columns the builder read for itself are not part of the row.
+    for (const column of internalColumns ?? []) {
+      for (const row of result.rows) Reflect.deleteProperty(row, column);
+    }
     const rows = joins
       ? result.rows.map((r) => nestJoinedRow(r, joins))
       : result.rows;
