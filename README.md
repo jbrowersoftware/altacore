@@ -2,7 +2,7 @@
 
 A lightweight, easy-to-use ORM framework for Node.js applications working with **Microsoft SQL Server**, **MySQL**, and **PostgreSQL**.
 
-> **Status:** pre-1.0, in active development. Typed CRUD, joins, aggregates, and keyset pagination work today across all three drivers — see the [`createDbCore` reference](#createdbcore-reference) for the full surface.
+> **Status:** pre-1.0, in active development. Typed CRUD, joins, aggregates, keyset pagination, multi-column search, and transactions with locking reads work today across all three drivers — see the [`createDbCore` reference](#createdbcore-reference) and [Transactions](#transactions) for the full surface.
 
 ## Why Altacore
 
