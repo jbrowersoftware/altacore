@@ -704,6 +704,7 @@ When you `orderBy` on MSSQL with `limit`/`offset`, your ordering is used directl
 ### Safety guards
 
 - `update` and `delete` require a non-empty `where` clause. Calling either with `where: {}` throws — refusing to update or delete every row in the table.
+- `update` and `delete` throw when their `where` holds an `undefined` value, at any depth (inside `and` / `or` branches and `exists` sub-filters too). `select` and `count` skip `undefined` values so a filter can be built conditionally, but on a write a skipped condition changes more rows than intended: `where: { orderId: 7, lineNo: undefined }` would write every line of order 7. Leave the key out to omit a condition, and use `null` to match `NULL`.
 - `insert` requires at least one column with a defined value.
 
 ### Null values in returned rows
@@ -720,6 +721,34 @@ type User = {
 ```
 
 The replacement is shallow — JSON column values keep their internal nulls intact.
+
+### Declaring a table's columns
+
+A row type exists only at compile time, so by default nothing ties its keys to the table: `select()` emits `SELECT *` and each row carries whatever names the database reports.
+
+MySQL, and SQL Server under its default collation, match identifiers without regard to case. A key spelled differently from its column — `woNumber` for a column declared `wonumber` — type-checks, filters and sorts correctly, and then reads back `undefined`, because the row holds `wonumber`.
+
+Pass the keys to `createDbCore` and the core names every column it reads:
+
+```ts
+type WorkOrder = { id: number; woNumber: number; dueDate?: string };
+
+const workOrders = createDbCore<WorkOrder>(db, 'wo', {
+  columns: { id: true, woNumber: true, dueDate: true },
+});
+
+await workOrders.select({ where: { woNumber: 7 } });
+// SELECT `id` AS `id`, `woNumber` AS `woNumber`, `dueDate` AS `dueDate`
+// FROM `wo` WHERE `woNumber` = ?
+```
+
+- **Every key of the row type must be listed.** A missing or misspelled key is a compile error.
+- **Each column is aliased to its key**, so a row comes back under the row type's spelling whatever name the engine reports for the bare column.
+- **The list replaces `*` wherever the core reads its own table**: `select`, `selectWithCount`, hydration lookups into this core, and the row returned by `insert` / `update` (`RETURNING` on pg, `OUTPUT INSERTED` on mssql). A `columns` projection on a single call is aliased the same way.
+- **Rows carry only the listed columns**, so a table you use a few columns of can be modeled with just those.
+- **Without the option nothing changes**: `SELECT *`, and keys as the database spells them.
+
+This covers spelling that differs by case. A key that differs from its column in any other way (`responseCode` for `response_code`) is not a valid column reference and fails in the database. So does a case difference on PostgreSQL, which compares quoted identifiers exactly.
 
 ## Database configuration
 

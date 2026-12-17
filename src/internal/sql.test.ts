@@ -572,9 +572,9 @@ describe('buildSelect with joins', () => {
       '(SELECT * FROM "users" ORDER BY "age" DESC LIMIT 10) AS "page"',
     );
     // Outer: full ordering — outer col via page alias, joined col via its alias.
-    expect(out.sql.endsWith('ORDER BY "page"."age" DESC, "o"."total" ASC')).toBe(
-      true,
-    );
+    expect(
+      out.sql.endsWith('ORDER BY "page"."age" DESC, "o"."total" ASC'),
+    ).toBe(true);
   });
 
   it('paginated join on mssql: all-joined orderBy leaves inner with synthetic order', () => {
@@ -1395,6 +1395,53 @@ describe('buildUpdate', () => {
       ).sql,
     ).toBe('UPDATE `users` SET `name` = ? WHERE `id` = ?');
   });
+
+  it('throws on an undefined where value instead of dropping the condition', () => {
+    // Would otherwise run as `WHERE "name" = $2` and write every row named b.
+    expect(() =>
+      buildUpdate<Row>('users', pgDialect, {
+        set: { age: 31 },
+        where: { id: undefined, name: 'b' },
+      }),
+    ).toThrow(
+      `altacore: update 'where' has an undefined value for column "id" ` +
+        `(refusing to ignore the condition on a write). Use null to match NULL.`,
+    );
+  });
+
+  it('names the undefined value when it is the only condition', () => {
+    expect(() =>
+      buildUpdate<Row>('users', pgDialect, {
+        set: { age: 31 },
+        where: { id: undefined },
+      }),
+    ).toThrow(/undefined value for column "id"/);
+  });
+
+  it('qualifies the outer column of an EXISTS subquery', () => {
+    // A bare "id" inside the subquery would bind to orders.id, not users.id.
+    type Order = { id: number; userId: number; status: string };
+    const orders = stubDb<Order>('orders');
+    expect(
+      buildUpdate<Row>('users', pgDialect, {
+        set: { active: false },
+        where: {
+          name: 'b',
+          exists: {
+            table: orders,
+            on: ['id', 'userId'],
+            where: { status: 'void' },
+          },
+        },
+      }),
+    ).toEqual({
+      sql:
+        'UPDATE "users" SET "active" = $1 WHERE "name" = $2 AND EXISTS ' +
+        '(SELECT 1 FROM "orders" AS "_ex0" ' +
+        'WHERE "_ex0"."userId" = "users"."id" AND "_ex0"."status" = $3)',
+      params: [false, 'b', 'void'],
+    });
+  });
 });
 
 describe('buildDelete', () => {
@@ -1409,5 +1456,32 @@ describe('buildDelete', () => {
     expect(() => buildDelete<Row>('users', pgDialect, { where: {} })).toThrow(
       /refusing to delete all rows/,
     );
+  });
+
+  it('throws on an undefined where value instead of dropping the condition', () => {
+    expect(() =>
+      buildDelete<Row>('users', pgDialect, {
+        where: { id: undefined, active: false },
+      }),
+    ).toThrow(
+      `altacore: delete 'where' has an undefined value for column "id" ` +
+        `(refusing to ignore the condition on a write). Use null to match NULL.`,
+    );
+  });
+
+  it('qualifies the outer column of an EXISTS subquery', () => {
+    type Order = { id: number; userId: number };
+    const orders = stubDb<Order>('orders');
+    expect(
+      buildDelete<Row>('users', mysqlDialect, {
+        where: { notExists: { table: orders, on: ['id', 'userId'] } },
+      }),
+    ).toEqual({
+      sql:
+        'DELETE FROM `users` WHERE NOT EXISTS ' +
+        '(SELECT 1 FROM `orders` AS `_ex0` ' +
+        'WHERE `_ex0`.`userId` = `users`.`id`)',
+      params: [],
+    });
   });
 });

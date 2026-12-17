@@ -30,6 +30,7 @@ export type {
   SelectFn,
   SelectOptions,
   SelectWithCountFn,
+  TableColumns,
   UpdateOptions,
   Where,
   WhereCondition,

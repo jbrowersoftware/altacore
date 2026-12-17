@@ -1,13 +1,14 @@
 import type { DatabaseConfig } from '../core/database.js';
 import { pgDialect } from '../internal/dialect.js';
+import { moduleExport } from '../internal/interop.js';
 import type { Driver, DriverFactory, QueryResult } from './types.js';
 
-export const createPgDriver: DriverFactory = (
+export const createPgDriver: DriverFactory = async (
   config: DatabaseConfig,
-): Driver => {
-  // Lazy-load pg to avoid requiring it if the driver isn't used
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const { Pool } = require('pg') as typeof import('pg');
+): Promise<Driver> => {
+  // Loaded here, not at module top level, so pg is only needed by a consumer
+  // that uses this driver.
+  const Pool = moduleExport(await import('pg'), 'Pool');
 
   const pool = new Pool({
     connectionString: config.connectionString,

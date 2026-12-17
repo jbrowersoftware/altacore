@@ -36,7 +36,17 @@ const users = createDbCore<User>(db, 'users');
 
 **SQL `NULL` becomes `undefined` in every returned row** (shallow — nulls inside JSON column values are preserved). So model nullable columns with `?:`. Convention in this codebase: type reads strictly (`T`, not `Partial<T>`); the consumer marks `?:`/nullable where the schema warrants it.
 
-`createDbCore` takes an optional second type parameter and third argument for [hydration](#hydration-fetching-fk-related-records): `createDbCore<User, UserHydration>(db, 'users', { hydration: {...} })`.
+**Keys must match the table's column names.** On MySQL and SQL Server identifiers match without regard to case, so a key that differs from its column only by case (`woNumber` for `wonumber`) compiles, filters and sorts correctly — and then reads back `undefined`, because `SELECT *` rows use the database's spelling. When the schema's spelling is not the keys' (a legacy or mixed-case schema), declare the keys:
+
+```ts
+const users = createDbCore<User>(db, 'users', {
+  columns: { id: true, email: true, active: true, age: true, bio: true },
+});
+```
+
+Every key of `T` must be listed (compile-enforced). The core then names each column, aliased to its key, in place of `SELECT *` / `RETURNING *` / `OUTPUT INSERTED.*`: `select`, `selectWithCount`, hydration lookups into the core, and pg/mssql `insert`/`update` all return rows under exactly those keys, and only those columns. A key that differs from its column by more than case is an invalid column reference and fails in the database.
+
+`createDbCore` takes an optional second type parameter and third argument for [hydration](#hydration-fetching-fk-related-records): `createDbCore<User, UserHydration>(db, 'users', { hydration: {...} })`. `columns` and `hydration` go in the same options object.
 
 ## `DbCore<T, H = {}>` surface
 
@@ -65,6 +75,7 @@ const users = createDbCore<User>(db, 'users');
 ### Safety guards (throw at runtime)
 
 - `update` / `delete` with an empty `where` (`{}`) throws — no accidental full-table writes.
+- `update` / `delete` with an `undefined` value anywhere in `where` throws (including inside `and`/`or` branches and `exists` sub-filters). `select` / `count` skip `undefined` values instead, so read filters can be built conditionally. Omit the key to drop a condition; use `null` for `IS NULL`.
 - `insert` requires at least one defined column.
 - Every join used with `select()` must supply `select.columns` (exception: aggregate-feeder joins, below).
 
@@ -308,7 +319,7 @@ db.driver.dialect.placeholder(1); // '$1' / '?' / '@p1'
 ## Public exports
 
 Values: `createDatabase`, `createDbCore`, `VERSION`.
-Types: `Database`, `DatabaseConfig`, `DatabaseDriver`, `PoolConfig`, `DbCore`, `CreateDbCoreOptions`, `HydrationRelation`, `HydrationSpec`, `SelectOptions`, `CountOptions`, `UpdateOptions`, `DeleteOptions`, `Where`, `WhereCondition`, `WhereOperators`, `ExistsSpec`, `ColRef`, `Expr`, `OrderBy`, `Keyset`, `KeysetKey`, `Aggregate`, `JoinType`, `OnPair`, `OnSpec`, `JoinSelect`, `JoinSpec`, `AnyJoin`, `SelectFn`, `SelectWithCountFn`, `Driver`, `DriverFactory`, `QueryResult`.
+Types: `Database`, `DatabaseConfig`, `DatabaseDriver`, `PoolConfig`, `DbCore`, `CreateDbCoreOptions`, `HydrationRelation`, `HydrationSpec`, `TableColumns`, `SelectOptions`, `CountOptions`, `UpdateOptions`, `DeleteOptions`, `Where`, `WhereCondition`, `WhereOperators`, `ExistsSpec`, `ColRef`, `Expr`, `OrderBy`, `Keyset`, `KeysetKey`, `Aggregate`, `JoinType`, `OnPair`, `OnSpec`, `JoinSelect`, `JoinSpec`, `AnyJoin`, `SelectFn`, `SelectWithCountFn`, `Driver`, `DriverFactory`, `QueryResult`.
 
 Anything not in that list is internal and may change without a major bump. Do not mock `DbCore<T>` by hand-rolling partial objects — the shape includes `tableName` and `selectWithCount`; prefer building through `createDbCore` or typing mocks against `DbCore<T>` so additions surface as type errors.
 
@@ -326,3 +337,5 @@ Anything not in that list is internal and may change without a major bump. Do no
 10. On MSSQL, always pass `orderBy` when paginating if you need stable pages.
 11. `hydrate` is for single FK-related records only — never lists; the FK column must survive a `columns` projection.
 12. Hydration keys must not share a name with a column or join alias on the same call — that throws.
+13. `update` / `delete` throw on an `undefined` value in `where`; `select` / `count` skip it. Check a key is defined before writing by it.
+14. MySQL / MSSQL: a row key that differs from its column by case reads back `undefined` unless the core declares `columns`.

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { createDbCore, type DbCore } from './dbCore.js';
 import type { Database, DatabaseDriver } from './database.js';
 import type { Driver, QueryResult } from '../drivers/types.js';
-import { mysqlDialect, pgDialect } from '../internal/dialect.js';
+import { mssqlDialect, mysqlDialect, pgDialect } from '../internal/dialect.js';
 import type { SqlDialect } from '../internal/where.js';
 
 type Captured = { sql: string; params: unknown[] };
@@ -867,5 +867,213 @@ describe('hydration', () => {
     await things.select({
       where: { exists: { table: users, on: ['id', 'id'] } },
     });
+  });
+});
+
+describe('declared columns', () => {
+  // A table whose DDL spells its columns differently from the row type's
+  // keys (`wonumber`, `duedate`) — the case the option exists for.
+  type WorkOrder = { id: number; woNumber: number; dueDate?: string };
+  const columns = { id: true, woNumber: true, dueDate: true } as const;
+
+  type Line = { id: number; woId: number; qty: number };
+
+  it('select() names every declared column, aliased, instead of SELECT *', async () => {
+    const { db, calls } = makeFakeDb([], 0, mysqlDialect, 'mysql');
+    const orders = createDbCore<WorkOrder>(db, 'wo', { columns });
+
+    await orders.select({ where: { woNumber: 7 } });
+
+    expect(calls[0]?.sql).toBe(
+      'SELECT `id` AS `id`, `woNumber` AS `woNumber`, `dueDate` AS `dueDate` ' +
+        'FROM `wo` WHERE `woNumber` = ?',
+    );
+  });
+
+  it('aliases an explicit columns projection too', async () => {
+    const { db, calls } = makeFakeDb([], 0, mysqlDialect, 'mysql');
+    const orders = createDbCore<WorkOrder>(db, 'wo', { columns });
+
+    await orders.select({ columns: ['woNumber'], limit: 1 });
+
+    expect(calls[0]?.sql).toBe(
+      'SELECT `woNumber` AS `woNumber` FROM `wo` LIMIT 1',
+    );
+  });
+
+  it('leaves a core without declared columns on SELECT *', async () => {
+    const { db, calls } = makeFakeDb([], 0, mysqlDialect, 'mysql');
+    const orders = createDbCore<WorkOrder>(db, 'wo');
+
+    await orders.select();
+    await orders.select({ columns: ['woNumber'] });
+
+    expect(calls[0]?.sql).toBe('SELECT * FROM `wo`');
+    expect(calls[1]?.sql).toBe('SELECT `woNumber` FROM `wo`');
+  });
+
+  it('names the outer columns of a join, qualified by the table', async () => {
+    const { db, calls } = makeFakeDb([], 0);
+    const orders = createDbCore<WorkOrder>(db, 'wo', { columns });
+    const lines = createDbCore<Line>(db, 'woline');
+
+    await orders.select({
+      join: {
+        table: lines,
+        alias: 'l',
+        on: ['id', 'woId'],
+        select: { columns: ['qty'] },
+      },
+    });
+
+    expect(calls[0]?.sql).toBe(
+      'SELECT "wo"."id" AS "id", "wo"."woNumber" AS "woNumber", ' +
+        '"wo"."dueDate" AS "dueDate", "l"."qty" AS "l.qty" FROM "wo" ' +
+        'INNER JOIN "woline" AS "l" ON "wo"."id" = "l"."woId"',
+    );
+  });
+
+  it('names the outer columns of a paginated join off the page subquery', async () => {
+    const { db, calls } = makeFakeDb([], 0);
+    const orders = createDbCore<WorkOrder>(db, 'wo', { columns });
+    const lines = createDbCore<Line>(db, 'woline');
+
+    await orders.select({
+      limit: 10,
+      join: {
+        table: lines,
+        type: 'left',
+        alias: 'l',
+        on: ['id', 'woId'],
+        select: { columns: ['qty'] },
+      },
+    });
+
+    // The inner subquery keeps `*`: it only feeds the `page` alias, and the
+    // join's ON columns must be reachable through it.
+    expect(calls[0]?.sql).toBe(
+      'SELECT "page"."id" AS "id", "page"."woNumber" AS "woNumber", ' +
+        '"page"."dueDate" AS "dueDate", "l"."qty" AS "l.qty" ' +
+        'FROM (SELECT * FROM "wo" LIMIT 10) AS "page" ' +
+        'LEFT JOIN "woline" AS "l" ON "page"."id" = "l"."woId"',
+    );
+  });
+
+  it('names the declared columns under keyset pagination', async () => {
+    const { db, calls } = makeFakeDb([], 0);
+    const orders = createDbCore<WorkOrder>(db, 'wo', { columns });
+
+    await orders.select({
+      keyset: { keys: [{ expr: { col: 'id' } }], after: [40], limit: 20 },
+    });
+
+    expect(calls[0]?.sql).toBe(
+      'SELECT "id" AS "id", "woNumber" AS "woNumber", "dueDate" AS "dueDate" ' +
+        'FROM "wo" WHERE "id" > $1 ORDER BY "id" ASC LIMIT 20',
+    );
+  });
+
+  it('selectWithCount names the columns on the rows query only', async () => {
+    const { db, calls } = makeFakeDb([{ count: 3 }], 1);
+    const orders = createDbCore<WorkOrder>(db, 'wo', { columns });
+
+    await orders.selectWithCount({ limit: 5 });
+
+    expect(calls.map((c) => c.sql).sort()).toEqual([
+      'SELECT "id" AS "id", "woNumber" AS "woNumber", "dueDate" AS "dueDate" ' +
+        'FROM "wo" LIMIT 5',
+      'SELECT COUNT(*) AS count FROM "wo"',
+    ]);
+  });
+
+  it('insert and update return the declared columns on pg', async () => {
+    const { db, calls } = makeFakeDb([{ id: 1, woNumber: 7 }], 1);
+    const orders = createDbCore<WorkOrder>(db, 'wo', { columns });
+
+    await orders.insert({ woNumber: 7 });
+    await orders.update({ where: { id: 1 }, set: { woNumber: 8 } });
+
+    const returning =
+      'RETURNING "id" AS "id", "woNumber" AS "woNumber", "dueDate" AS "dueDate"';
+    expect(calls[0]?.sql).toBe(
+      `INSERT INTO "wo" ("woNumber") VALUES ($1) ${returning}`,
+    );
+    expect(calls[1]?.sql).toBe(
+      `UPDATE "wo" SET "woNumber" = $1 WHERE "id" = $2 ${returning}`,
+    );
+  });
+
+  it('insert and update return the declared columns on mssql', async () => {
+    const { db, calls } = makeFakeDb(
+      [{ id: 1, woNumber: 7 }],
+      1,
+      mssqlDialect,
+      'mssql',
+    );
+    const orders = createDbCore<WorkOrder>(db, 'wo', { columns });
+
+    await orders.insert({ woNumber: 7 });
+    await orders.update({ where: { id: 1 }, set: { woNumber: 8 } });
+
+    const output =
+      'OUTPUT INSERTED.[id] AS [id], INSERTED.[woNumber] AS [woNumber], ' +
+      'INSERTED.[dueDate] AS [dueDate]';
+    expect(calls[0]?.sql).toBe(
+      `INSERT INTO [wo] ([woNumber]) ${output} VALUES (@p1)`,
+    );
+    expect(calls[1]?.sql).toBe(
+      `UPDATE [wo] SET [woNumber] = @p1 ${output} WHERE [id] = @p2`,
+    );
+  });
+
+  it('writes on mysql are unchanged (no rows are returned to name)', async () => {
+    const { db, calls } = makeFakeDb([], 1, mysqlDialect, 'mysql');
+    const orders = createDbCore<WorkOrder>(db, 'wo', { columns });
+
+    await orders.insert({ woNumber: 7 });
+    await orders.update({ where: { id: 1 }, set: { woNumber: 8 } });
+
+    expect(calls[0]?.sql).toBe('INSERT INTO `wo` (`woNumber`) VALUES (?)');
+    expect(calls[1]?.sql).toBe('UPDATE `wo` SET `woNumber` = ? WHERE `id` = ?');
+  });
+
+  it('a hydration lookup uses the related core’s declared columns', async () => {
+    const { db: woDb, calls: woCalls } = makeFakeDb([{ id: 5, woNumber: 7 }]);
+    const { db: lineDb } = makeFakeDb([{ id: 1, woId: 5, qty: 2 }]);
+    const orders = createDbCore<WorkOrder>(woDb, 'wo', { columns });
+    const lines = createDbCore<Line, { order: WorkOrder }>(lineDb, 'woline', {
+      hydration: { order: { table: orders, on: ['woId', 'id'] } },
+    });
+
+    const out = await lines.select({ hydrate: ['order'] });
+
+    expect(woCalls[0]?.sql).toBe(
+      'SELECT "id" AS "id", "woNumber" AS "woNumber", "dueDate" AS "dueDate" ' +
+        'FROM "wo" WHERE "id" IN ($1)',
+    );
+    expect(out[0]?.order).toEqual({ id: 5, woNumber: 7 });
+  });
+
+  it('requires every key of the row type and no others (type-level)', () => {
+    const { db } = makeFakeDb();
+
+    createDbCore<WorkOrder>(db, 'wo', {
+      // @ts-expect-error `dueDate` is a key of WorkOrder and must be listed
+      columns: { id: true, woNumber: true },
+    });
+
+    createDbCore<WorkOrder>(db, 'wo', {
+      // @ts-expect-error `wonumber` is not a key of WorkOrder
+      columns: { id: true, woNumber: true, dueDate: true, wonumber: true },
+    });
+  });
+
+  it('throws when the column list is empty', () => {
+    const { db } = makeFakeDb();
+    expect(() =>
+      createDbCore<WorkOrder>(db, 'wo', {
+        columns: {} as { id: true; woNumber: true; dueDate: true },
+      }),
+    ).toThrow(`altacore: 'columns' for table "wo" cannot be empty.`);
   });
 });

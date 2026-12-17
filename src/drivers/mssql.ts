@@ -1,15 +1,16 @@
 import type { DatabaseConfig } from '../core/database.js';
 import { mssqlDialect } from '../internal/dialect.js';
+import { moduleExport } from '../internal/interop.js';
 import type { Driver, DriverFactory, QueryResult } from './types.js';
 
-export const createMssqlDriver: DriverFactory = (
+export const createMssqlDriver: DriverFactory = async (
   config: DatabaseConfig,
-): Driver => {
-  // Lazy-load mssql to avoid requiring it if the driver isn't used
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const mssql = require('mssql') as typeof import('mssql');
+): Promise<Driver> => {
+  // Loaded here, not at module top level, so mssql is only needed by a
+  // consumer that uses this driver.
+  const ConnectionPool = moduleExport(await import('mssql'), 'ConnectionPool');
 
-  const pool = new mssql.ConnectionPool(config.connectionString);
+  const pool = new ConnectionPool(config.connectionString);
 
   // The connection string is parsed in the constructor; layer pool overrides
   // onto the resulting config before connect() runs. `config` exists at

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { buildWhere, type SqlDialect } from './where.js';
+import type { DbCore } from '../core/dbCore.js';
+import { assertWhereDefined, buildWhere, type SqlDialect } from './where.js';
 
 const pg: SqlDialect = {
   placeholder: (i) => `$${i}`,
@@ -267,5 +268,85 @@ describe('buildWhere', () => {
       // @ts-expect-error testing runtime guard
       buildWhere<Row>({ or: { id: 1 } }, pg),
     ).toThrow(/"or" expects an array/);
+  });
+});
+
+describe('assertWhereDefined', () => {
+  const orders = { tableName: 'orders' } as DbCore<{
+    userId: number;
+    status: string;
+  }>;
+
+  it('accepts a where with every value defined', () => {
+    expect(() =>
+      assertWhereDefined<Row>(
+        {
+          id: 1,
+          bio: null,
+          age: { gt: 18, ne: null },
+          or: [{ name: 'a' }, { name: { in: ['b', 'c'] } }],
+          exists: {
+            table: orders,
+            on: ['id', 'userId'],
+            where: { status: 'x' },
+          },
+        },
+        'update',
+      ),
+    ).not.toThrow();
+  });
+
+  it('accepts a missing or empty where (the empty-where guard handles those)', () => {
+    expect(() => assertWhereDefined<Row>(undefined, 'delete')).not.toThrow();
+    expect(() => assertWhereDefined<Row>({}, 'delete')).not.toThrow();
+  });
+
+  it('throws on an undefined column value', () => {
+    expect(() =>
+      assertWhereDefined<Row>({ id: undefined, name: 'a' }, 'update'),
+    ).toThrow(/update 'where' has an undefined value for column "id"/);
+  });
+
+  it('throws on an undefined operator value', () => {
+    expect(() =>
+      assertWhereDefined<Row>({ age: { gt: undefined, lte: 65 } }, 'delete'),
+    ).toThrow(
+      /delete 'where' has an undefined value for operator "gt" on column "age"/,
+    );
+  });
+
+  it('throws on an undefined value inside an and/or branch', () => {
+    expect(() =>
+      assertWhereDefined<Row>(
+        { or: [{ id: 1 }, { and: [{ name: undefined }] }] },
+        'update',
+      ),
+    ).toThrow(/column "name"/);
+  });
+
+  it('throws on an undefined value inside an EXISTS sub-filter', () => {
+    expect(() =>
+      assertWhereDefined<Row>(
+        {
+          notExists: [
+            {
+              table: orders,
+              on: ['id', 'userId'],
+              where: { status: undefined },
+            },
+          ],
+        },
+        'delete',
+      ),
+    ).toThrow(/column "status"/);
+  });
+
+  it('still skips a group key that is itself undefined', () => {
+    expect(() =>
+      assertWhereDefined<Row>(
+        { id: 1, or: undefined, exists: undefined },
+        'update',
+      ),
+    ).not.toThrow();
   });
 });

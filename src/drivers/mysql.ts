@@ -2,14 +2,15 @@ import type { PoolOptions, ResultSetHeader } from 'mysql2/promise';
 
 import type { DatabaseConfig } from '../core/database.js';
 import { mysqlDialect } from '../internal/dialect.js';
+import { moduleExport } from '../internal/interop.js';
 import type { Driver, DriverFactory, QueryResult } from './types.js';
 
-export const createMysqlDriver: DriverFactory = (
+export const createMysqlDriver: DriverFactory = async (
   config: DatabaseConfig,
-): Driver => {
-  // Lazy-load mysql2 to avoid requiring it if the driver isn't used
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const { createPool } = require('mysql2/promise') as typeof import('mysql2/promise');
+): Promise<Driver> => {
+  // Loaded here, not at module top level, so mysql2 is only needed by a
+  // consumer that uses this driver.
+  const createPool = moduleExport(await import('mysql2/promise'), 'createPool');
 
   // mysql2 takes pool sizing on the options object, not the URI.
   // `min` is intentionally not forwarded — mysql2 has no minimum-idle setting.

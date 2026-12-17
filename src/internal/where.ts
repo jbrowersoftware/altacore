@@ -231,6 +231,61 @@ export function buildWhere<T>(
   return { sql: r.sql, params: r.params };
 }
 
+// Throws when a write's `where` carries an undefined column value.
+//
+// buildWhere drops undefined values, which lets a read be filtered
+// conditionally. On a write a dropped filter means more rows changed: with a
+// two-part key, `{ orderId: 7, lineNo: undefined }` would write every line of
+// order 7. A value that is undefined here is almost always a bug upstream (a
+// misspelled property, a row that was never loaded), so refuse it.
+//
+// Only column values are checked, at any depth (and/or branches, EXISTS
+// sub-filters). A group key left undefined (`or: undefined`) is still skipped.
+export function assertWhereDefined<T>(
+  where: Where<T> | undefined,
+  operation: 'update' | 'delete',
+): void {
+  if (!where) return;
+
+  const fail = (column: string, operator?: string): never => {
+    const target = operator
+      ? `operator "${operator}" on column "${column}"`
+      : `column "${column}"`;
+    throw new TypeError(
+      `altacore: ${operation} 'where' has an undefined value for ${target} ` +
+        `(refusing to ignore the condition on a write). ` +
+        `Use null to match NULL.`,
+    );
+  };
+
+  for (const [column, condition] of Object.entries(where)) {
+    if (column === 'and' || column === 'or') {
+      if (!Array.isArray(condition)) continue;
+      for (const branch of condition as readonly Where<T>[]) {
+        assertWhereDefined(branch, operation);
+      }
+      continue;
+    }
+
+    if (column === 'exists' || column === 'notExists') {
+      if (condition === undefined) continue;
+      const specs = Array.isArray(condition) ? condition : [condition];
+      for (const spec of specs as readonly ExistsSpecRuntime[]) {
+        assertWhereDefined(spec.where, operation);
+      }
+      continue;
+    }
+
+    if (condition === undefined) fail(column);
+
+    if (isOperatorObject(condition)) {
+      for (const [operator, value] of Object.entries(condition)) {
+        if (value === undefined) fail(column, operator);
+      }
+    }
+  }
+}
+
 // -----------------------------------------------------------------------------
 // EXISTS / NOT EXISTS correlated subqueries
 // -----------------------------------------------------------------------------

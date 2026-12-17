@@ -23,6 +23,13 @@ export default tseslint.config(
       },
     },
   },
+  // Node scripts run outside the build, so they see Node's globals.
+  {
+    files: ['scripts/**/*.mjs'],
+    languageOptions: {
+      globals: { console: 'readonly' },
+    },
+  },
   {
     files: ['src/**/*.test.ts'],
     rules: {

@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`columns` option on `createDbCore`** — declare the row type's keys so the core names every column it reads, each aliased to its key, in place of `SELECT *` / `RETURNING *` / `OUTPUT INSERTED.*`. This fixes rows reading back `undefined` on MySQL and SQL Server when a key differs from its column by case (`woNumber` for a column declared `wonumber`): those engines accept the key in `where` and `orderBy`, but a `SELECT *` row carries the column's own spelling. Usage: `createDbCore<T>(db, table, { columns: { id: true, woNumber: true } })`; every key of `T` is required at compile time. It applies to `select`, `selectWithCount`, hydration lookups into the core, and the rows returned by `insert` / `update` on pg and mssql. Opt-in: a core without it is unchanged.
+- New public type export: `TableColumns`.
+
+### Fixed
+
+- **The ES-module build works in a pure ES-module process.** The drivers loaded their database package with `require()`, which the ESM bundle replaced with a shim that throws `Dynamic require of "mssql" is not supported` unless a global `require` exists. In a `"type": "module"` project every driver failed on its first query; the workaround was to install one (`globalThis.require ??= createRequire(import.meta.url)`), which can now be removed. Both builds load the package with `import()`. Installing a single driver still works.
+- **`exists` / `notExists` inside an `update` or `delete` `where` now correlates to the row being written.** The outer column was emitted unqualified (`"_ex0"."userId" = "id"`), so when the subquery's table had a column of the same name it bound to that one instead and the subquery no longer depended on the outer row — the write then matched every row or none. The column is now qualified with the table name, as `select` and `count` already did.
+
+### Changed
+
+- **`update` and `delete` throw when `where` holds an `undefined` value**, at any depth (including `and` / `or` branches and `exists` sub-filters). The condition used to be dropped, so `where: { orderId: 7, lineNo: undefined }` wrote every line of order 7. `select` and `count` are unchanged and still skip `undefined` values. Code that relied on a write ignoring an `undefined` condition must leave the key out instead.
+- **`DriverFactory` returns `Promise<Driver>`** (was `Driver`), because a factory now awaits the import of its package. Type-only; no public function accepts a `DriverFactory`.
+
 ## [0.2.1] - 2026-08-17
 
 ### Fixed

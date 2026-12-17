@@ -30,5 +30,6 @@ Anything not re-exported from `src/index.ts` is implicitly private and may chang
 
 - `npm run build` — tsup → `dist/` (esm + cjs + `.d.ts`)
 - `npm test` — vitest
+- `npm run smoke` — loads the built `dist/` as ESM and as CJS and makes each driver load its package; run after a build (the unit tests run the source, so they cannot catch a build that only works in one module format)
 - `npm run typecheck` — `tsc --noEmit`
 - `npm run lint` — eslint flat config (type-aware on `src/**`, syntax-only elsewhere)

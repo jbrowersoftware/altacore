@@ -18,4 +18,6 @@ export type Driver = {
   close(): Promise<void>;
 };
 
-export type DriverFactory = (config: DatabaseConfig) => Driver;
+// Async because a factory loads its database package with `import()`: the
+// packages are optional, so they cannot be imported at module top level.
+export type DriverFactory = (config: DatabaseConfig) => Promise<Driver>;

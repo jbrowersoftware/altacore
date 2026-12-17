@@ -335,8 +335,30 @@ export type HydrationSpec<T, H> = {
   [K in keyof H]-?: HydrationRelation<T, NonNullable<H[K]>>;
 };
 
+// -----------------------------------------------------------------------------
+// Declared columns
+// -----------------------------------------------------------------------------
+// A row type exists only at compile time, so by default nothing ties its keys
+// to the table: `select()` emits `SELECT *` and the rows carry whatever names
+// the database reports. MySQL and SQL Server match identifiers without regard
+// to case, so a key spelled differently from the column (`woNumber` for a
+// column declared `wonumber`) type-checks, filters and sorts correctly — and
+// then reads back `undefined`, because the row holds `wonumber`.
+//
+// Listing the columns in createDbCore's `columns` option gives the core the
+// keys at runtime. It then names every column it reads, aliased to the key
+// (`wonumber AS woNumber` in effect), in place of `SELECT *`, `RETURNING *`
+// and `OUTPUT INSERTED.*`, so rows come back under the row type's own keys.
+//
+// Every key of T must be listed: `-?` makes an optional key required here, so
+// a missing or misspelled column is a compile error.
+export type TableColumns<T> = {
+  readonly [K in keyof T & string]-?: true;
+};
+
 export type CreateDbCoreOptions<T, H> = {
   hydration?: HydrationSpec<T, H>;
+  columns?: TableColumns<T>;
 };
 
 // Overload ordering is significant — TS picks the first matching signature.
@@ -538,12 +560,37 @@ export function createDbCore<T, H = NoHydration>(
 
   const supportsReturn = dialect.returningStrategy !== 'none';
 
+  // The keys of T, when the core was given them (see TableColumns).
+  const declaredColumns = coreOptions?.columns
+    ? (Object.keys(coreOptions.columns) as Array<keyof T & string>)
+    : undefined;
+  if (declaredColumns?.length === 0) {
+    throw new TypeError(
+      `altacore: 'columns' for table "${table}" cannot be empty. ` +
+        `Omit the option or list every column.`,
+    );
+  }
+
+  // With declared columns, a select that names none reads the declared list
+  // instead of `*`, and every outer column is aliased to its key.
+  const withDeclaredColumns = (
+    options?: SelectRuntimeInput<T>,
+  ): SelectRuntimeInput<T> | undefined =>
+    declaredColumns
+      ? {
+          ...options,
+          columns: options?.columns ?? declaredColumns,
+          aliasColumns: true,
+        }
+      : options;
+
   // The single-signature implementation is shared between `select` and
   // `selectWithCount`. The overloads on SelectFn/SelectWithCountFn narrow
   // the return type at the call site; `SelectInput<T>` widens options to
   // include `join?` so the runtime can read it. Casts at assignment
   // restore each public multi-overload type.
-  const doSelect = async (options?: SelectRuntimeInput<T>) => {
+  const doSelect = async (callOptions?: SelectRuntimeInput<T>) => {
+    const options = withDeclaredColumns(callOptions);
     // Resolve + validate hydration before touching SQL so a bad hydrate key
     // or a projected-away FK column fails without a round-trip.
     const hydrations = resolveHydration(
@@ -605,6 +652,7 @@ export function createDbCore<T, H = NoHydration>(
       dialect,
       values,
       supportsReturn,
+      declaredColumns,
     );
     const result = await driver.query<T>(sql, params);
     const first = result.rows[0];
@@ -622,6 +670,7 @@ export function createDbCore<T, H = NoHydration>(
       dialect,
       options,
       supportsReturn,
+      declaredColumns,
     );
     const result = await driver.query<T>(sql, params);
     // pg/mssql: rows are the post-update state. mysql: no return — empty.

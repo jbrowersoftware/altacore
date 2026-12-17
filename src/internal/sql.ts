@@ -1,4 +1,5 @@
 import {
+  assertWhereDefined,
   buildWhere,
   renderExpr,
   type ExprRuntime,
@@ -32,8 +33,43 @@ type JoinsInput = AnyJoinInput | readonly AnyJoinInput[];
 export type SelectInput<T> = SelectOptions<T, any> & {
   join?: JoinsInput;
   aggregates?: readonly Aggregate<T, any>[];
+  // Set by a core that declares its columns: alias each outer column to its
+  // own name (see projectColumn).
+  aliasColumns?: boolean;
 };
 /* eslint-enable @typescript-eslint/no-explicit-any */
+
+// One outer-table column in a SELECT list, optionally qualified.
+//
+// With `alias`, the column is emitted as `<ref> AS <name>`. Engines that match
+// identifiers without regard to case do not agree on the name they report for
+// a bare column reference (the spelling in the query, or the one in the
+// table's definition); an alias always comes back exactly as written.
+function projectColumn(
+  dialect: SqlDialect,
+  column: string,
+  qualifierQ: string | undefined,
+  alias: boolean | undefined,
+): string {
+  const colQ = dialect.quoteIdentifier(column);
+  const ref = qualifierQ ? `${qualifierQ}.${colQ}` : colQ;
+  return alias ? `${ref} AS ${colQ}` : ref;
+}
+
+// The row a write hands back: every column, or the listed ones aliased to
+// their own names (same reason as projectColumn). Only called for dialects
+// that can return rows.
+function returningClause(
+  dialect: SqlDialect,
+  columns: readonly string[] | undefined,
+): string {
+  const output = dialect.returningStrategy === 'output';
+  const keyword = output ? 'OUTPUT' : 'RETURNING';
+  const source = output ? 'INSERTED' : undefined;
+  if (!columns) return `${keyword} ${source ? `${source}.*` : '*'}`;
+  const list = columns.map((c) => projectColumn(dialect, c, source, true));
+  return `${keyword} ${list.join(', ')}`;
+}
 
 function ensureNonNegInt(value: number, name: string): void {
   if (!Number.isInteger(value) || value < 0) {
@@ -410,7 +446,9 @@ export function buildSelect<T>(
       );
     }
     for (const c of outerCols) {
-      projections.push(`${tableQ}.${dialect.quoteIdentifier(c)}`);
+      projections.push(
+        projectColumn(dialect, c, tableQ, options?.aliasColumns),
+      );
     }
   }
 
@@ -518,7 +556,7 @@ function buildSelectPaginatedJoin<T>(
       );
     }
     for (const c of outerCols) {
-      projections.push(`${pageQ}.${dialect.quoteIdentifier(c)}`);
+      projections.push(projectColumn(dialect, c, pageQ, options.aliasColumns));
     }
   }
 
@@ -591,8 +629,14 @@ function buildSelectKeyset<T>(
     projections.push(hasJoins ? `${tableQ}.*` : '*');
   } else {
     for (const c of outerCols) {
-      const colQ = dialect.quoteIdentifier(c);
-      projections.push(hasJoins ? `${tableQ}.${colQ}` : colQ);
+      projections.push(
+        projectColumn(
+          dialect,
+          c,
+          hasJoins ? tableQ : undefined,
+          options.aliasColumns,
+        ),
+      );
     }
   }
 
@@ -699,7 +743,11 @@ function buildSelectFlat<T>(
     if (columns.length === 0) {
       throw new TypeError(EMPTY_COLUMNS_ERROR);
     }
-    projections.push(...columns.map((c) => dialect.quoteIdentifier(c)));
+    projections.push(
+      ...columns.map((c) =>
+        projectColumn(dialect, c, undefined, options?.aliasColumns),
+      ),
+    );
   }
   projections.push(...aggR.projections);
 
@@ -765,6 +813,9 @@ export function buildInsert<T>(
   dialect: SqlDialect,
   values: Partial<T>,
   returnRows = false,
+  // The core's declared columns, when it has them: the returned row then
+  // names these instead of `*`.
+  returnColumns?: readonly string[],
 ): SqlBuilt {
   const tableQ = dialect.quoteIdentifier(table);
   const entries = Object.entries(values as Record<string, unknown>).filter(
@@ -787,9 +838,11 @@ export function buildInsert<T>(
   let sql: string;
   if (returnRows && dialect.returningStrategy === 'output') {
     // mssql: OUTPUT goes between (cols) and VALUES.
-    sql = `INSERT INTO ${tableQ} (${cols}) OUTPUT INSERTED.* VALUES (${placeholders})`;
+    const output = returningClause(dialect, returnColumns);
+    sql = `INSERT INTO ${tableQ} (${cols}) ${output} VALUES (${placeholders})`;
   } else if (returnRows && dialect.returningStrategy === 'returning') {
-    sql = `INSERT INTO ${tableQ} (${cols}) VALUES (${placeholders}) RETURNING *`;
+    const returning = returningClause(dialect, returnColumns);
+    sql = `INSERT INTO ${tableQ} (${cols}) VALUES (${placeholders}) ${returning}`;
   } else {
     sql = `INSERT INTO ${tableQ} (${cols}) VALUES (${placeholders})`;
   }
@@ -802,6 +855,8 @@ export function buildUpdate<T>(
   dialect: SqlDialect,
   options: UpdateOptions<T>,
   returnRows = false,
+  // As buildInsert's `returnColumns`.
+  returnColumns?: readonly string[],
 ): SqlBuilt {
   const tableQ = dialect.quoteIdentifier(table);
   const setEntries = Object.entries(
@@ -827,8 +882,18 @@ export function buildUpdate<T>(
     }
   }
 
-  // Continue placeholder numbering past the SET params.
-  const where = buildWhere(options.where, dialect, params.length);
+  assertWhereDefined(options.where, 'update');
+  // Continue placeholder numbering past the SET params. Columns stay
+  // unqualified, but the table is passed so an EXISTS subquery can name the
+  // row being written: left bare, its outer column would bind to a same-named
+  // column of the subquery's own table.
+  const where = buildWhere(
+    options.where,
+    dialect,
+    params.length,
+    undefined,
+    table,
+  );
 
   if (!where.sql) {
     throw new TypeError(
@@ -841,9 +906,11 @@ export function buildUpdate<T>(
   let sql: string;
   if (returnRows && dialect.returningStrategy === 'output') {
     // mssql: OUTPUT goes between SET and WHERE.
-    sql = `UPDATE ${tableQ} SET ${setSql} OUTPUT INSERTED.* WHERE ${where.sql}`;
+    const output = returningClause(dialect, returnColumns);
+    sql = `UPDATE ${tableQ} SET ${setSql} ${output} WHERE ${where.sql}`;
   } else if (returnRows && dialect.returningStrategy === 'returning') {
-    sql = `UPDATE ${tableQ} SET ${setSql} WHERE ${where.sql} RETURNING *`;
+    const returning = returningClause(dialect, returnColumns);
+    sql = `UPDATE ${tableQ} SET ${setSql} WHERE ${where.sql} ${returning}`;
   } else {
     sql = `UPDATE ${tableQ} SET ${setSql} WHERE ${where.sql}`;
   }
@@ -856,7 +923,9 @@ export function buildDelete<T>(
   options: DeleteOptions<T>,
 ): SqlBuilt {
   const tableQ = dialect.quoteIdentifier(table);
-  const where = buildWhere(options.where, dialect);
+  assertWhereDefined(options.where, 'delete');
+  // The table is passed for EXISTS correlation — see buildUpdate.
+  const where = buildWhere(options.where, dialect, 0, undefined, table);
 
   if (!where.sql) {
     throw new TypeError(
