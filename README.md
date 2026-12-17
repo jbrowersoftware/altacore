@@ -847,6 +847,7 @@ When you `orderBy` on MSSQL with `limit`/`offset`, your ordering is used directl
 - `update` and `delete` require a non-empty `where` clause. Calling either with `where: {}` throws — refusing to update or delete every row in the table.
 - `update` and `delete` throw when their `where` holds an `undefined` value, at any depth (inside `and` / `or` branches and `exists` sub-filters too). `select` and `count` skip `undefined` values so a filter can be built conditionally, but on a write a skipped condition changes more rows than intended: `where: { orderId: 7, lineNo: undefined }` would write every line of order 7. Leave the key out to omit a condition, and use `null` to match `NULL`.
 - `insert` requires at least one column with a defined value.
+- `select` with [`lock`](#locking-the-rows-you-read) throws outside `db.transaction`, where the lock would be released as soon as the statement ended, and when combined with `join`, `aggregates` or `groupBy`.
 
 ### Null values in returned rows
 
@@ -936,15 +937,15 @@ const moved = await db.transaction(async () => {
 
 **The cores need no handle.** While the function is running, everything it does through `db` is part of the transaction: every core created from `db`, the helpers the function calls, hydration lookups, and `db.driver.query`. These are the cores you already have, created once at module level; nothing is passed along or rebuilt. Code running at the same time elsewhere, another request for instance, is not affected and goes on using the pool. (Altacore tracks which code is inside a transaction with Node's `AsyncLocalStorage`.)
 
-The function receives a handle for raw SQL on the transaction's connection, for what the cores do not express, such as a locking read:
+The function receives a handle for raw SQL on the transaction's connection, for what the cores do not express:
 
 ```ts
 await db.transaction(async (tx) => {
-  const { rows } = await tx.query<{ qty: number }>(
-    'SELECT qty FROM stock WHERE id = $1 FOR UPDATE',
-    [id],
+  await tx.query(
+    'INSERT INTO stock_history (stock_id, qty) SELECT id, qty FROM stock WHERE warehouse = $1',
+    ['A'],
   );
-  await stock.update({ where: { id }, set: { qty: rows[0]!.qty - 1 } });
+  await stock.update({ where: { warehouse: 'A' }, set: { qty: 0 } });
 });
 ```
 
@@ -956,7 +957,33 @@ What to know:
 - **Keep it short.** A transaction holds one pooled connection, and the locks it has taken, until it ends. Do the slow work (an HTTP call, a file upload) before or after.
 - **Only `db` is covered.** A second `createDatabase` has its own pool and its own transactions, even when it points at the same server.
 - **A failed statement follows the engine's own rule.** PostgreSQL refuses the rest of a transaction once a statement in it fails, and will not commit it: if the function catches that error and returns normally, `db.transaction` rejects, saying the transaction was rolled back. MySQL and SQL Server usually undo the failed statement alone and let the transaction go on.
-- **Not supported yet:** choosing an isolation level (each engine's default applies), and a locking read through a core (`FOR UPDATE`); use `tx.query` for that.
+- **Not supported yet:** choosing an isolation level. Each engine's default applies.
+
+### Locking the rows you read
+
+A transaction does not by itself stop two requests from reading the same row and each writing back a value computed from what it read: both read a `qty` of 10, both write 9, and one sale is lost. `lock` on a `select` holds the rows it reads until the transaction ends, so the second request waits for the first to finish and then reads the value the first one wrote.
+
+```ts
+await db.transaction(async () => {
+  const [row] = await stock.select({ where: { id }, lock: 'update' });
+  if (!row || row.qty < 1) throw new Error('out of stock');
+  await stock.update({ where: { id }, set: { qty: row.qty - 1 } });
+});
+```
+
+| `lock`     | Use it for                                                                                                                                                                     | PostgreSQL   | MySQL                | SQL Server                       |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------ | -------------------- | -------------------------------- |
+| `'update'` | Rows you are about to change. No other transaction can change them, or lock them for update itself, until yours ends.                                                          | `FOR UPDATE` | `FOR UPDATE`         | `WITH (UPDLOCK, ROWLOCK)`        |
+| `'share'`  | Rows that must stay as they are while you write something that depends on them, such as a parent row while you insert its children. Others can still read and share-lock them. | `FOR SHARE`  | `LOCK IN SHARE MODE` | `WITH (REPEATABLEREAD, ROWLOCK)` |
+
+A `select` without `lock` is not held up by either.
+
+- **Only inside `db.transaction`.** Outside one, the lock would be released as soon as the statement ended, so the `select` throws instead of running.
+- **One table.** `lock` cannot be combined with `join`, `aggregates` or `groupBy`: all three throw, and `join` is a compile error as well. Lock the rows with a select of their own, then read the related data in the same transaction. `hydrate` is allowed; its lookups are separate statements and take no lock.
+- **Filter by a key or an indexed column.** A database locks what it reads to find the rows, not only what it returns. With no index to use, MySQL locks every row it scans, and SQL Server waits behind other transactions' locks on rows it only examines.
+- **Lock rows in the same order everywhere** (pass `orderBy`). Otherwise two transactions can each hold a row the other wants, and the database ends one of them with a deadlock error.
+- **A blocked transaction waits** for as long as the engine's lock timeout allows. There is no `NOWAIT` / `SKIP LOCKED` option yet; use `tx.query` for those.
+- `selectWithCount` locks the rows of its select. Its count takes no lock.
 
 ## Raw queries (escape hatch)
 
@@ -974,7 +1001,7 @@ console.log(result.rowCount); // number
 await db.driver.close();
 ```
 
-Inside [`db.transaction`](#transactions), `db.driver.query` runs on the transaction's connection like everything else.
+Inside [`db.transaction`](#transactions), `db.driver.query` runs on the transaction's connection like everything else. `db.driver.inTransaction()` tells you whether the calling code is inside one.
 
 Placeholders are dialect-specific: `@p1` for MSSQL, `?` for MySQL, `$1` for PostgreSQL. The dialect helpers are also exposed at `db.driver.dialect`:
 

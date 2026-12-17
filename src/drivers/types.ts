@@ -16,6 +16,10 @@ export type Driver = {
   ): Promise<QueryResult<R>>;
   // Idempotent.
   close(): Promise<void>;
+  // Whether the calling code is inside db.transaction() on this driver's
+  // database. Optional: a driver written by hand need not know, and one
+  // made by spreading a real driver keeps the real answer.
+  inTransaction?(): boolean;
 };
 
 // Async because a factory loads its database package with `import()`: the

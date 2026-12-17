@@ -43,6 +43,10 @@ export const pgDialect: SqlDialect = {
   formatLimitOffset: standardLimitOffset,
   returningStrategy: 'returning',
   stringAgg: (expr, separator) => `STRING_AGG(${expr}, ${separator})`,
+  rowLock: (mode) => ({
+    tableHint: '',
+    suffix: mode === 'update' ? ' FOR UPDATE' : ' FOR SHARE',
+  }),
   likeOperator: 'ILIKE',
   likeExtraWildcards: '',
   castToText: (expr) => `CAST(${expr} AS TEXT)`,
@@ -71,6 +75,12 @@ export const mysqlDialect: SqlDialect = {
   returningStrategy: 'none',
   stringAgg: (expr, separator) =>
     `GROUP_CONCAT(${expr} SEPARATOR ${separator})`,
+  // LOCK IN SHARE MODE, not its newer spelling FOR SHARE: the two are
+  // equivalent, and only the older one is accepted before MySQL 8.0.
+  rowLock: (mode) => ({
+    tableHint: '',
+    suffix: mode === 'update' ? ' FOR UPDATE' : ' LOCK IN SHARE MODE',
+  }),
   likeOperator: 'LIKE',
   likeExtraWildcards: '',
   castToText: (expr) => `CAST(${expr} AS CHAR)`,
@@ -92,6 +102,17 @@ export const mssqlDialect: SqlDialect = {
   formatLimitOffset: mssqlLimitOffset,
   returningStrategy: 'output',
   stringAgg: (expr, separator) => `STRING_AGG(${expr}, ${separator})`,
+  // SQL Server has no locking clause; a read is told what to lock by hints
+  // on the table. UPDLOCK takes update locks and REPEATABLEREAD shared
+  // locks, both held until the transaction ends. ROWLOCK asks for them on
+  // rows, where the server might otherwise lock whole pages.
+  rowLock: (mode) => ({
+    tableHint:
+      mode === 'update'
+        ? ' WITH (UPDLOCK, ROWLOCK)'
+        : ' WITH (REPEATABLEREAD, ROWLOCK)',
+    suffix: '',
+  }),
   likeOperator: 'LIKE',
   likeExtraWildcards: '[',
   castToText: (expr) => `CAST(${expr} AS NVARCHAR(50))`,

@@ -1,4 +1,4 @@
-import type { Where } from '../core/dbCore.js';
+import type { LockMode, Where } from '../core/dbCore.js';
 import { buildSearch, NO_MATCH, type SearchSpecRuntime } from './search.js';
 
 export type SqlDialect = {
@@ -27,6 +27,13 @@ export type SqlDialect = {
   // STRING_AGG; mysql uses GROUP_CONCAT(... SEPARATOR ...). Returns the full
   // function call without the trailing `AS <alias>`.
   stringAgg: (expr: string, separator: string) => string;
+
+  // How a select locks the rows it reads until its transaction ends (the
+  // `lock` select option). A dialect does it one of two ways and leaves the
+  // other part empty: a hint on the table reference (mssql), or a clause
+  // that closes the statement (pg, mysql). Each part carries its own leading
+  // space, so both can be appended as they are.
+  rowLock: (mode: LockMode) => { tableHint: string; suffix: string };
 
   // --- Text search (the `search` where condition; see search.ts) ---
 

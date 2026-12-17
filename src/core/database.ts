@@ -116,6 +116,7 @@ export function databaseOver(
     async close() {
       if (real) await real.close();
     },
+    inTransaction: () => active.getStore() !== undefined,
   };
 
   const transaction = async <R>(

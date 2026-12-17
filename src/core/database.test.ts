@@ -392,6 +392,103 @@ describe('db.transaction', () => {
     expect(b.log).toEqual(['pool: SELECT COUNT(*) AS count FROM "stock"']);
   });
 
+  describe('locking reads', () => {
+    it('runs a locking select on the transaction, ahead of the write', async () => {
+      const { db, log } = makeDb({
+        rows: () => [{ id: 1, partNum: 7, qty: 3 }],
+      });
+      const stock = createDbCore<Stock>(db, 'stock');
+
+      await db.transaction(async () => {
+        const [row] = await stock.select({ where: { id: 1 }, lock: 'update' });
+        await stock.update({
+          where: { id: 1 },
+          set: { qty: (row?.qty ?? 0) - 1 },
+        });
+      });
+
+      expect(log).toEqual([
+        'tx1: BEGIN',
+        'tx1: SELECT * FROM "stock" WHERE "id" = $1 FOR UPDATE',
+        'tx1: UPDATE "stock" SET "qty" = $1 WHERE "id" = $2 RETURNING *',
+        'tx1: COMMIT',
+      ]);
+    });
+
+    it('refuses a locking select outside a transaction', async () => {
+      const { db, log, loads } = makeDb();
+      const stock = createDbCore<Stock>(db, 'stock');
+
+      await expect(
+        stock.select({ where: { id: 1 }, lock: 'update' }),
+      ).rejects.toThrow(/select 'lock' needs a transaction/);
+
+      // Nothing was sent, and the driver was not even loaded.
+      expect(log).toEqual([]);
+      expect(loads()).toBe(0);
+    });
+
+    it('refuses one issued beside a transaction, not inside it', async () => {
+      const { db, log } = makeDb();
+      const stock = createDbCore<Stock>(db, 'stock');
+      const locked = () => stock.select({ where: { id: 1 }, lock: 'share' });
+
+      const [inside, outside] = await Promise.allSettled([
+        db.transaction(locked),
+        locked(),
+      ]);
+
+      expect(inside.status).toBe('fulfilled');
+      expect(outside.status).toBe('rejected');
+      expect(log).toEqual([
+        'tx1: BEGIN',
+        'tx1: SELECT * FROM "stock" WHERE "id" = $1 FOR SHARE',
+        'tx1: COMMIT',
+      ]);
+    });
+
+    it('rejects one issued after its transaction has ended', async () => {
+      const { db, log } = makeDb();
+      const stock = createDbCore<Stock>(db, 'stock');
+      let late: unknown;
+
+      await db.transaction(async () => {
+        setTimeout(() => {
+          stock
+            .select({ where: { id: 1 }, lock: 'update' })
+            .catch((error: unknown) => {
+              late = error;
+            });
+        }, 1);
+        await Promise.resolve();
+      });
+      await settle();
+      await settle();
+
+      expect(String(late)).toMatch(/has already ended/);
+      expect(log).toEqual(['tx1: BEGIN', 'tx1: COMMIT']);
+    });
+
+    it('db.driver.inTransaction() tells the two apart', async () => {
+      const { db } = makeDb();
+      const other = makeDb();
+      // A consumer's wrapped driver keeps the answer.
+      const wrapped = { ...db.driver };
+      const seen: Array<boolean | undefined> = [];
+
+      seen.push(db.driver.inTransaction?.());
+      await db.transaction(async () => {
+        await settle();
+        seen.push(db.driver.inTransaction?.());
+        seen.push(wrapped.inTransaction?.());
+        seen.push(other.db.driver.inTransaction?.());
+      });
+      seen.push(db.driver.inTransaction?.());
+
+      expect(seen).toEqual([false, true, true, false, false]);
+    });
+  });
+
   describe('started inside another', () => {
     it('joins it: one transaction, one commit', async () => {
       const { db, log } = makeDb();

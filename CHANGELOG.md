@@ -26,8 +26,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A statement issued after the function has returned is rejected instead of running outside the transaction.
   - A transaction started inside another joins it (no savepoints). If the inner one fails, the whole transaction rolls back even when the outer function catches the error; the outer call rejects with the inner failure as `cause`.
   - On PostgreSQL, a `COMMIT` that the server answers with `ROLLBACK` (a statement in the transaction had failed) rejects instead of resolving as if it had committed.
-  - Not included: isolation levels, savepoints, locking reads through a core.
+  - Not included: isolation levels, savepoints.
 - New public type export: `Transaction`.
+- **`lock` option on `select`** — a locking read: `select({ where, lock: 'update' })` holds the rows it reads until the transaction ends, so a value read and then written back cannot be changed in between by another request. `'update'` is for rows about to be changed (`FOR UPDATE` on PostgreSQL and MySQL, `WITH (UPDLOCK, ROWLOCK)` on SQL Server); `'share'` is for rows that must stay as they are while dependent rows are written (`FOR SHARE`, `LOCK IN SHARE MODE`, `WITH (REPEATABLEREAD, ROWLOCK)`).
+  - Only inside `db.transaction`. Outside one the lock would be released as soon as the statement ended, so the `select` throws before sending anything.
+  - Single-table selects only. With `join`, `aggregates` or `groupBy` it throws, and `lock` beside `join` is also a compile error. It works with `where`, `columns`, `orderBy`, `limit` / `offset`, `keyset`, `hydrate` and `selectWithCount` (the rows are locked; the count and the hydration lookups are not).
+  - No wait options (`NOWAIT`, `SKIP LOCKED`).
+- **`db.driver.inTransaction()`** — whether the calling code is inside `db.transaction` on that database.
+- New public type export: `LockMode`.
 
 ### Fixed
 
@@ -41,7 +47,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`search` is now a reserved key in `where`**, alongside `and`, `or`, `exists` and `notExists`. A column literally named `search` can no longer be filtered through the property syntax.
 - **`Database` has a second member, `transaction`.** `createDatabase` supplies it, so most code is unaffected. An object typed `Database` and assembled by hand (for example `{ driver: { ...db.driver, query: wrapped } }`) no longer type-checks until it carries the original's: `{ ...db, driver: { … } }`. `createDbCore` now accepts anything with a `driver`, so a test double that supplies only that still works when it is not annotated as `Database`.
 - **`Expr` has a third member, `CaseExpr`** (and with it `OrderBy`, keyset keys and aggregate args). Code that only builds these values is unaffected; code that narrows an `Expr` by hand must handle the new member.
-- **`SqlDialect` gains four required members** used by `search`: `likeOperator`, `likeExtraWildcards`, `castToText` and `fullText`. The three built-in dialects are unaffected; a hand-built `SqlDialect` must add them.
+- **`SqlDialect` gains five required members**: `likeOperator`, `likeExtraWildcards`, `castToText` and `fullText`, used by `search`, and `rowLock`, used by `lock`. The three built-in dialects are unaffected; a hand-built `SqlDialect` must add them.
+- **`Driver` gains an optional member, `inTransaction`.** A hand-built `Driver` still type-checks without it; a core over such a driver cannot tell whether it is in a transaction and runs a `lock` select as asked.
+- **`selectWithCount` sends nothing when its select is refused.** The select's checks (an unknown `hydrate` key, an invalid option, a `lock` outside a transaction) now run before either query is issued. The count used to be sent anyway and its result discarded.
 
 ## [0.2.1] - 2026-08-17
 

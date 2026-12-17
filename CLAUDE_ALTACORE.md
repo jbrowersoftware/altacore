@@ -79,6 +79,7 @@ Every key of `T` must be listed (compile-enforced). The core then names each col
 - `update` / `delete` with an `undefined` value anywhere in `where` throws (including inside `and`/`or` branches and `exists` sub-filters). `select` / `count` skip `undefined` values instead, so read filters can be built conditionally. Omit the key to drop a condition; use `null` for `IS NULL`.
 - `insert` requires at least one defined column.
 - Every join used with `select()` must supply `select.columns` (exception: aggregate-feeder joins, below).
+- `select` with `lock` throws outside `db.transaction`, and when combined with `join`, `aggregates` or `groupBy`.
 
 ## `select` options
 
@@ -94,6 +95,7 @@ users.select({
   aggregates?: Aggregate[],
   keyset?: Keyset,                  // mutually exclusive with limit/offset
   hydrate?: ['org', ...],           // keys of H — see Hydration section
+  lock?: 'update' | 'share',        // row locks held to the end of the transaction — see Transactions
 });
 ```
 
@@ -394,7 +396,28 @@ const moved = await db.transaction(async (tx) => {
 - Only the `db` whose `transaction` was called is covered; a second `createDatabase` is separate.
 - pg: after any failed statement the transaction cannot continue or commit; catching the error and returning still rejects. mysql/mssql usually undo only the failed statement.
 - Keep transactions short (no HTTP calls inside): each holds a pooled connection and its locks.
-- Not available: isolation level option, savepoints, `FOR UPDATE` through a core (use `tx.query` with raw SQL for a locking read).
+- Not available: isolation level option, savepoints.
+
+### Locking reads (`lock`)
+
+Read a row, then write a value computed from it → lock it on the read, or two concurrent requests both read the old value and one write is lost:
+
+```ts
+await db.transaction(async () => {
+  const [row] = await stock.select({ where: { id }, lock: 'update' });
+  if (!row || row.qty < 1) throw new Error('out of stock');
+  await stock.update({ where: { id }, set: { qty: row.qty - 1 } });
+});
+```
+
+- `lock: 'update'` — rows about to be changed; other transactions cannot change them or lock them for update until this one ends (`FOR UPDATE` on pg/mysql, `WITH (UPDLOCK, ROWLOCK)` on mssql).
+- `lock: 'share'` — rows that must not change while dependent rows are written (parent while inserting children); others can still read and share-lock them (`FOR SHARE` pg, `LOCK IN SHARE MODE` mysql, `WITH (REPEATABLEREAD, ROWLOCK)` mssql).
+- **Do not write raw `… FOR UPDATE` through `tx.query` for a single-table read; use the option.** It emits the right SQL per engine.
+- Only inside `db.transaction` — outside one the `select` throws.
+- Single table only: not with `join` (compile error + throws), `aggregates` or `groupBy` (throw). Lock with a select of its own, then read related data in the same transaction. `hydrate` is allowed (its lookups are not locked). Works with `where`, `columns`, `orderBy`, `limit`/`offset`, `keyset`.
+- Filter by a key or an indexed column (an unindexed `where` locks or waits on far more rows than it returns), and pass `orderBy` when locking several rows so every transaction locks them in the same order (avoids deadlocks).
+- No `NOWAIT` / `SKIP LOCKED` option — `tx.query` for those.
+- `db.driver.inTransaction()` → `boolean`: whether the calling code is inside `db.transaction`.
 
 ## Raw SQL escape hatch
 
@@ -413,7 +436,7 @@ db.driver.dialect.placeholder(1); // '$1' / '?' / '@p1'
 ## Public exports
 
 Values: `createDatabase`, `createDbCore`, `VERSION`.
-Types: `Database`, `DatabaseConfig`, `DatabaseDriver`, `PoolConfig`, `Transaction`, `DbCore`, `CreateDbCoreOptions`, `HydrationRelation`, `HydrationSpec`, `TableColumns`, `SelectOptions`, `CountOptions`, `UpdateOptions`, `DeleteOptions`, `Where`, `WhereCondition`, `WhereOperators`, `ExistsSpec`, `SearchSpec`, `SearchMatch`, `ColRef`, `Expr`, `CaseExpr`, `CaseBranch`, `OrderBy`, `Keyset`, `KeysetKey`, `Aggregate`, `JoinType`, `OnPair`, `OnSpec`, `JoinSelect`, `JoinSpec`, `AnyJoin`, `SelectFn`, `SelectWithCountFn`, `Driver`, `DriverFactory`, `QueryResult`.
+Types: `Database`, `DatabaseConfig`, `DatabaseDriver`, `PoolConfig`, `Transaction`, `DbCore`, `CreateDbCoreOptions`, `HydrationRelation`, `HydrationSpec`, `TableColumns`, `SelectOptions`, `CountOptions`, `UpdateOptions`, `DeleteOptions`, `Where`, `WhereCondition`, `WhereOperators`, `ExistsSpec`, `SearchSpec`, `SearchMatch`, `ColRef`, `Expr`, `CaseExpr`, `CaseBranch`, `OrderBy`, `Keyset`, `KeysetKey`, `LockMode`, `Aggregate`, `JoinType`, `OnPair`, `OnSpec`, `JoinSelect`, `JoinSpec`, `AnyJoin`, `SelectFn`, `SelectWithCountFn`, `Driver`, `DriverFactory`, `QueryResult`.
 
 Anything not in that list is internal and may change without a major bump. Do not mock `DbCore<T>` by hand-rolling partial objects — the shape includes `tableName` and `selectWithCount`; prefer building through `createDbCore` or typing mocks against `DbCore<T>` so additions surface as type errors.
 
@@ -436,3 +459,4 @@ Anything not in that list is internal and may change without a major bump. Do no
 15. Search boxes go through `where.search`; `match: 'contains'` scans the table, `'words'` needs a full-text index.
 16. Ordering by a rank (or any non-column order) is a `case` expression in `orderBy`, not raw SQL; give it an `else`.
 17. Multi-statement writes that must succeed or fail together go in `db.transaction(async () => { … })`, using the normal cores; await every query inside it.
+18. Read-then-write of the same row inside a transaction → `select({ …, lock: 'update' })` on the read. `lock` works only inside `db.transaction` and only on a single-table select.

@@ -27,6 +27,7 @@ export type {
   JoinType,
   Keyset,
   KeysetKey,
+  LockMode,
   OnPair,
   OnSpec,
   OrderBy,

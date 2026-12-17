@@ -661,6 +661,18 @@ describe('createDbCore', () => {
     expect(out.total).toBe(99);
     expect(out.rows).toEqual([{ id: 1, name: 'a', age: 30 }]);
   });
+
+  it('selectWithCount sends nothing when its select is refused', async () => {
+    const { db, calls } = makeFakeDb([{ count: 1 }], 1);
+    const things = createDbCore<Row>(db, 'things');
+
+    await expect(
+      things.selectWithCount({ where: { active: true }, columns: [] }),
+    ).rejects.toThrow(/'columns' cannot be empty/);
+
+    // Not even the count, whose own options were fine.
+    expect(calls).toEqual([]);
+  });
 });
 
 describe('hydration', () => {
@@ -870,6 +882,25 @@ describe('hydration', () => {
     await things.select({
       where: { exists: { table: users, on: ['id', 'id'] } },
     });
+  });
+
+  it('a locking select leaves its hydration lookups unlocked', async () => {
+    const { users, userCalls, orgCalls } = makeCores(
+      [[{ id: 1, email: 'a@x.com', orgId: 10 }]],
+      [{ id: 10, name: 'A' }],
+    );
+
+    const out = await users.select({
+      where: { id: 1 },
+      hydrate: ['org'],
+      lock: 'update',
+    });
+
+    expect(userCalls[0]?.sql).toBe(
+      'SELECT * FROM "users" WHERE "id" = $1 FOR UPDATE',
+    );
+    expect(orgCalls[0]?.sql).toBe('SELECT * FROM "orgs" WHERE "id" IN ($1)');
+    expect(out[0]?.org).toEqual({ id: 10, name: 'A' });
   });
 });
 
@@ -1397,5 +1428,126 @@ describe('case expressions', () => {
       // @ts-expect-error `total` belongs to the joined table
       orderBy: { case: [{ when: { total: { gt: 100 } }, then: 0 }] },
     });
+  });
+});
+
+describe('lock', () => {
+  type Stock = { id: number; partNum: number; qty: number };
+  type Bin = { id: number; stockId: number; label: string };
+
+  // A database whose driver says whether it is in a transaction.
+  const makeLockDb = (inTransaction: boolean) => {
+    const { db, calls } = makeFakeDb([{ id: 1, partNum: 7, qty: 3 }], 1);
+    const answering: FakeDatabase = {
+      driver: { ...db.driver, inTransaction: () => inTransaction },
+    };
+    return { db: answering, calls };
+  };
+
+  it('select() locks the rows it reads inside a transaction', async () => {
+    const { db, calls } = makeLockDb(true);
+    const stock = createDbCore<Stock>(db, 'stock');
+
+    const rows = await stock.select({
+      where: { partNum: 7 },
+      orderBy: { col: 'id' },
+      lock: 'update',
+    });
+
+    expect(calls).toEqual([
+      {
+        sql: 'SELECT * FROM "stock" WHERE "partNum" = $1 ORDER BY "id" ASC FOR UPDATE',
+        params: [7],
+      },
+    ]);
+    expect(rows).toEqual([{ id: 1, partNum: 7, qty: 3 }]);
+  });
+
+  it('select() refuses a lock outside a transaction, before any query', async () => {
+    const { db, calls } = makeLockDb(false);
+    const stock = createDbCore<Stock>(db, 'stock');
+
+    await expect(
+      stock.select({ where: { id: 1 }, lock: 'update' }),
+    ).rejects.toThrow(
+      "altacore: select 'lock' needs a transaction. Outside db.transaction() " +
+        'the lock is released as soon as the statement ends.',
+    );
+    await expect(stock.selectWithCount({ lock: 'share' })).rejects.toThrow(
+      /needs a transaction/,
+    );
+    expect(calls).toEqual([]);
+  });
+
+  it('leaves an unlocked select alone outside a transaction', async () => {
+    const { db, calls } = makeLockDb(false);
+    const stock = createDbCore<Stock>(db, 'stock');
+
+    await stock.select({ where: { id: 1 } });
+
+    expect(calls[0]?.sql).toBe('SELECT * FROM "stock" WHERE "id" = $1');
+  });
+
+  it('runs the lock on a driver that cannot say whether it is in a transaction', async () => {
+    const { db, calls } = makeFakeDb([], 0, mssqlDialect, 'mssql');
+    const stock = createDbCore<Stock>(db, 'stock');
+
+    await stock.select({ where: { id: 1 }, lock: 'share' });
+
+    expect(calls[0]?.sql).toBe(
+      'SELECT * FROM [stock] WITH (REPEATABLEREAD, ROWLOCK) WHERE [id] = @p1',
+    );
+  });
+
+  it('keeps the lock with declared columns', async () => {
+    const { db, calls } = makeFakeDb([], 0, mysqlDialect, 'mysql');
+    const stock = createDbCore<Stock>(db, 'stock', {
+      columns: { id: true, partNum: true, qty: true },
+    });
+
+    await stock.select({ where: { id: 1 }, lock: 'update' });
+
+    expect(calls[0]?.sql).toBe(
+      'SELECT `id` AS `id`, `partNum` AS `partNum`, `qty` AS `qty` ' +
+        'FROM `stock` WHERE `id` = ? FOR UPDATE',
+    );
+  });
+
+  it('selectWithCount() locks the rows, not the count', async () => {
+    const { db, calls } = makeLockDb(true);
+    const stock = createDbCore<Stock>(db, 'stock');
+
+    await stock.selectWithCount({
+      where: { partNum: 7 },
+      limit: 10,
+      lock: 'update',
+    });
+
+    expect(calls.map((call) => call.sql)).toEqual([
+      'SELECT * FROM "stock" WHERE "partNum" = $1 LIMIT 10 FOR UPDATE',
+      'SELECT COUNT(*) AS count FROM "stock" WHERE "partNum" = $1',
+    ]);
+  });
+
+  it('refuses a lock beside a join, at compile time and at runtime', async () => {
+    const { db, calls } = makeLockDb(true);
+    const stock = createDbCore<Stock>(db, 'stock');
+    const bins = createDbCore<Bin>(db, 'bin');
+
+    await expect(
+      stock.select({
+        // @ts-expect-error — `lock` rules out the overloads that take a
+        // join, so the compiler reports the join; without `lock` this
+        // call compiles.
+        join: {
+          table: bins,
+          alias: 'b',
+          on: ['id', 'stockId'],
+          select: { columns: ['label'] },
+        },
+        lock: 'update',
+      }),
+    ).rejects.toThrow(/'lock' cannot be combined with 'join'/);
+    expect(calls).toEqual([]);
   });
 });

@@ -75,6 +75,50 @@ function returningClause(
   return `${keyword} ${list.join(', ')}`;
 }
 
+type LockParts = ReturnType<SqlDialect['rowLock']>;
+const NO_LOCK: LockParts = { tableHint: '', suffix: '' };
+const LOCK_MODES: ReadonlySet<unknown> = new Set(['update', 'share']);
+
+// The dialect's two fragments for a select's `lock` (both empty without
+// one), after checking the select is one that can lock.
+//
+// A locking read covers the rows of one table as they are stored. Joined
+// tables are refused because the engines disagree on what a lock over a join
+// covers (every table on pg and mysql, with pg rejecting the nullable side of
+// an outer join; the hinted table alone on mssql), and grouped rows because
+// pg will not lock them.
+function buildLock<T>(
+  dialect: SqlDialect,
+  options: SelectInput<T> | undefined,
+  hasJoins: boolean,
+): LockParts {
+  const mode: unknown = options?.lock;
+  if (mode === undefined) return NO_LOCK;
+  if (!LOCK_MODES.has(mode)) {
+    const shown =
+      typeof mode === 'string' ? `"${mode}"` : `of type ${typeof mode}`;
+    throw new TypeError(
+      `altacore: unknown lock ${shown}. Expected 'update' or 'share'.`,
+    );
+  }
+  if (hasJoins) {
+    throw new TypeError(
+      `altacore: 'lock' cannot be combined with 'join'. Lock the rows with ` +
+        `a select of their own, then read the joined data in the same ` +
+        `transaction.`,
+    );
+  }
+  const grouped =
+    (options?.aggregates?.length ?? 0) > 0 ||
+    toList(options?.groupBy).length > 0;
+  if (grouped) {
+    throw new TypeError(
+      `altacore: 'lock' cannot be combined with 'aggregates' or 'groupBy'.`,
+    );
+  }
+  return dialect.rowLock(mode as NonNullable<SelectInput<T>['lock']>);
+}
+
 function ensureNonNegInt(value: number, name: string): void {
   if (!Number.isInteger(value) || value < 0) {
     throw new TypeError(
@@ -440,18 +484,21 @@ export function buildSelect<T>(
   options?: SelectInput<T>,
 ): SqlBuilt {
   const joins = normalizeJoins(options?.join);
+  // Throws for a lock the select cannot take, so only the two single-table
+  // builders below ever receive one.
+  const lock = buildLock(dialect, options, joins.length > 0);
 
   // Keyset/cursor pagination handles its own LIMIT and ORDER BY, and pages
   // the joined result set directly (flat emission, never the subquery wrap).
   // Works with or without joins.
   if (options?.keyset) {
-    return buildSelectKeyset(table, dialect, options, joins);
+    return buildSelectKeyset(table, dialect, options, joins, lock);
   }
 
   // Fast path: no joins — preserve the existing unqualified emission so
   // single-table behavior and tests are unchanged.
   if (joins.length === 0) {
-    return buildSelectFlat(table, dialect, options);
+    return buildSelectFlat(table, dialect, options, [], lock);
   }
 
   // Paginated joins: subquery-wrap the outer table so LIMIT/OFFSET applies
@@ -669,6 +716,7 @@ function buildSelectKeyset<T>(
   dialect: SqlDialect,
   options: SelectInput<T>,
   joins: readonly AnyJoinInput[],
+  lock: LockParts,
 ): SqlBuilt {
   if (options.limit !== undefined || options.offset !== undefined) {
     throw new TypeError(
@@ -761,7 +809,7 @@ function buildSelectKeyset<T>(
     table,
   );
 
-  let sql = `SELECT ${projections.join(', ')} FROM ${tableQ}`;
+  let sql = `SELECT ${projections.join(', ')} FROM ${tableQ}${lock.tableHint}`;
   if (joinChunk.sql) sql += ` ${joinChunk.sql}`;
   if (whereSql) sql += ` WHERE ${whereSql}`;
   sql += groupR.sql;
@@ -772,6 +820,7 @@ function buildSelectKeyset<T>(
     // Keyset always has an ORDER BY, so MSSQL needs no synthetic one.
     sql += dialect.formatLimitOffset(keyset.limit, undefined, true);
   }
+  sql += lock.suffix;
 
   return {
     sql,
@@ -793,6 +842,7 @@ function buildSelectFlat<T>(
   // Expressions to return as extra columns, after everything else in the
   // SELECT list (see buildSelectPaginatedJoin).
   computed: readonly ComputedColumn[] = [],
+  lock: LockParts = NO_LOCK,
 ): SqlBuilt {
   const tableQ = dialect.quoteIdentifier(table);
   // Single-table path: bare `{ col }` refs stay unqualified (existing
@@ -860,7 +910,7 @@ function buildSelectFlat<T>(
   }
   projections.push(...aggR.projections, ...computedProjections);
 
-  let sql = `SELECT ${projections.join(', ')} FROM ${tableQ}`;
+  let sql = `SELECT ${projections.join(', ')} FROM ${tableQ}${lock.tableHint}`;
   if (where.sql) sql += ` WHERE ${where.sql}`;
   sql += groupR.sql;
   sql += orderR.sql;
@@ -873,6 +923,7 @@ function buildSelectFlat<T>(
     options?.offset,
     orderR.sql !== '',
   );
+  sql += lock.suffix;
 
   return {
     sql,

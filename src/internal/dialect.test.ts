@@ -71,6 +71,39 @@ describe('mssqlDialect', () => {
   });
 });
 
+describe('rowLock', () => {
+  it('pg and mysql close the statement with a locking clause', () => {
+    expect(pgDialect.rowLock('update')).toEqual({
+      tableHint: '',
+      suffix: ' FOR UPDATE',
+    });
+    expect(pgDialect.rowLock('share')).toEqual({
+      tableHint: '',
+      suffix: ' FOR SHARE',
+    });
+    expect(mysqlDialect.rowLock('update')).toEqual({
+      tableHint: '',
+      suffix: ' FOR UPDATE',
+    });
+    // The spelling every MySQL version accepts.
+    expect(mysqlDialect.rowLock('share')).toEqual({
+      tableHint: '',
+      suffix: ' LOCK IN SHARE MODE',
+    });
+  });
+
+  it('mssql hints the table instead', () => {
+    expect(mssqlDialect.rowLock('update')).toEqual({
+      tableHint: ' WITH (UPDLOCK, ROWLOCK)',
+      suffix: '',
+    });
+    expect(mssqlDialect.rowLock('share')).toEqual({
+      tableHint: ' WITH (REPEATABLEREAD, ROWLOCK)',
+      suffix: '',
+    });
+  });
+});
+
 describe('DIALECTS lookup', () => {
   it('exposes one entry per DatabaseDriver', () => {
     expect(DIALECTS.pg).toBe(pgDialect);

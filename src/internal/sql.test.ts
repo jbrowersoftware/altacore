@@ -1755,6 +1755,178 @@ describe('buildSelect — keyset cursor', () => {
   });
 });
 
+describe('buildSelect — lock', () => {
+  type Order = { id: number; userId: number; total: number };
+  const orders = stubDb<Order>('orders');
+  const join = {
+    table: orders,
+    alias: 'o',
+    on: ['id', 'userId'],
+    select: { columns: ['total'] },
+  } as const;
+
+  it('closes a pg select with FOR UPDATE / FOR SHARE', () => {
+    expect(
+      buildSelect<Row>('users', pgDialect, {
+        where: { id: 1 },
+        lock: 'update',
+      }),
+    ).toEqual({
+      sql: 'SELECT * FROM "users" WHERE "id" = $1 FOR UPDATE',
+      params: [1],
+    });
+    expect(
+      buildSelect<Row>('users', pgDialect, { where: { id: 1 }, lock: 'share' }),
+    ).toEqual({
+      sql: 'SELECT * FROM "users" WHERE "id" = $1 FOR SHARE',
+      params: [1],
+    });
+  });
+
+  it('closes a mysql select with FOR UPDATE / LOCK IN SHARE MODE', () => {
+    expect(
+      buildSelect<Row>('users', mysqlDialect, {
+        where: { id: 1 },
+        lock: 'update',
+      }).sql,
+    ).toBe('SELECT * FROM `users` WHERE `id` = ? FOR UPDATE');
+    expect(
+      buildSelect<Row>('users', mysqlDialect, {
+        where: { id: 1 },
+        lock: 'share',
+      }).sql,
+    ).toBe('SELECT * FROM `users` WHERE `id` = ? LOCK IN SHARE MODE');
+  });
+
+  it('hints the table on mssql', () => {
+    expect(
+      buildSelect<Row>('users', mssqlDialect, {
+        where: { id: 1 },
+        lock: 'update',
+      }),
+    ).toEqual({
+      sql: 'SELECT * FROM [users] WITH (UPDLOCK, ROWLOCK) WHERE [id] = @p1',
+      params: [1],
+    });
+    expect(
+      buildSelect<Row>('users', mssqlDialect, {
+        where: { id: 1 },
+        lock: 'share',
+      }).sql,
+    ).toBe(
+      'SELECT * FROM [users] WITH (REPEATABLEREAD, ROWLOCK) WHERE [id] = @p1',
+    );
+  });
+
+  it('puts the clause after ORDER BY and LIMIT / OFFSET', () => {
+    const options = {
+      columns: ['id', 'age'],
+      where: { active: true },
+      orderBy: { col: 'id' },
+      limit: 5,
+      offset: 10,
+      lock: 'update',
+    } as const;
+
+    expect(buildSelect<Row>('users', pgDialect, options).sql).toBe(
+      'SELECT "id", "age" FROM "users" WHERE "active" = $1 ' +
+        'ORDER BY "id" ASC LIMIT 5 OFFSET 10 FOR UPDATE',
+    );
+    expect(buildSelect<Row>('users', mysqlDialect, options).sql).toBe(
+      'SELECT `id`, `age` FROM `users` WHERE `active` = ? ' +
+        'ORDER BY `id` ASC LIMIT 5 OFFSET 10 FOR UPDATE',
+    );
+    expect(buildSelect<Row>('users', mssqlDialect, options).sql).toBe(
+      'SELECT [id], [age] FROM [users] WITH (UPDLOCK, ROWLOCK) ' +
+        'WHERE [active] = @p1 ' +
+        'ORDER BY [id] ASC OFFSET 10 ROWS FETCH NEXT 5 ROWS ONLY',
+    );
+  });
+
+  it('locks every row of the table when there is no where', () => {
+    expect(buildSelect<Row>('users', pgDialect, { lock: 'share' }).sql).toBe(
+      'SELECT * FROM "users" FOR SHARE',
+    );
+    expect(buildSelect<Row>('users', mssqlDialect, { lock: 'share' }).sql).toBe(
+      'SELECT * FROM [users] WITH (REPEATABLEREAD, ROWLOCK)',
+    );
+  });
+
+  it('locks a keyset page of a single table', () => {
+    const options = {
+      where: { active: true },
+      keyset: { keys: [{ expr: { col: 'id' } }], after: [5], limit: 10 },
+      lock: 'update',
+    } as const;
+
+    expect(buildSelect<Row>('users', pgDialect, options)).toEqual({
+      sql:
+        'SELECT * FROM "users" WHERE "active" = $1 AND "id" > $2 ' +
+        'ORDER BY "id" ASC LIMIT 10 FOR UPDATE',
+      params: [true, 5],
+    });
+    expect(buildSelect<Row>('users', mssqlDialect, options).sql).toBe(
+      'SELECT * FROM [users] WITH (UPDLOCK, ROWLOCK) ' +
+        'WHERE [active] = @p1 AND [id] > @p2 ' +
+        'ORDER BY [id] ASC OFFSET 0 ROWS FETCH NEXT 10 ROWS ONLY',
+    );
+  });
+
+  it('adds nothing without the option', () => {
+    expect(
+      buildSelect<Row>('users', mssqlDialect, { where: { id: 1 } }).sql,
+    ).toBe('SELECT * FROM [users] WHERE [id] = @p1');
+  });
+
+  it('rejects a lock on a select that joins', () => {
+    const message = /'lock' cannot be combined with 'join'/;
+    expect(() =>
+      buildSelect<Row>('users', pgDialect, { join, lock: 'update' }),
+    ).toThrow(message);
+    // The paginated and the keyset join paths.
+    expect(() =>
+      buildSelect<Row>('users', pgDialect, { join, limit: 5, lock: 'update' }),
+    ).toThrow(message);
+    expect(() =>
+      buildSelect<Row>('users', pgDialect, {
+        join,
+        keyset: { keys: [{ expr: { col: 'id' } }], after: [5] },
+        lock: 'share',
+      }),
+    ).toThrow(message);
+  });
+
+  it('rejects a lock on grouped or aggregated rows', () => {
+    const message = /'lock' cannot be combined with 'aggregates' or 'groupBy'/;
+    expect(() =>
+      buildSelect<Row>('users', pgDialect, {
+        columns: ['age'],
+        groupBy: { col: 'age' },
+        lock: 'update',
+      }),
+    ).toThrow(message);
+    expect(() =>
+      buildSelect<Row>('users', pgDialect, {
+        columns: ['age'],
+        groupBy: { col: 'age' },
+        aggregates: [{ fn: 'count', arg: '*', as: 'n' }],
+        lock: 'update',
+      }),
+    ).toThrow(message);
+  });
+
+  it('rejects an unknown lock', () => {
+    expect(() =>
+      buildSelect<Row>('users', pgDialect, { lock: 'exclusive' as never }),
+    ).toThrow(
+      "altacore: unknown lock \"exclusive\". Expected 'update' or 'share'.",
+    );
+    expect(() =>
+      buildSelect<Row>('users', pgDialect, { lock: true as never }),
+    ).toThrow(/unknown lock of type boolean/);
+  });
+});
+
 describe('buildInsert', () => {
   it('emits INSERT with the supplied columns', () => {
     expect(

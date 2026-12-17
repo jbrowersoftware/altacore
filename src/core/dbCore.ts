@@ -187,6 +187,21 @@ export type Aggregate<T, M = EmptyAliasMap> =
   | { fn: 'sum' | 'avg' | 'min' | 'max'; arg: Expr<T, M>; as: string }
   | { fn: 'stringAgg'; arg: Expr<T, M>; separator: string; as: string };
 
+// How a select locks the rows it reads until the transaction ends.
+//
+//   update  for rows about to be changed: no other transaction can change
+//           them, or lock them for update itself, until this one ends, so a
+//           value read here is still the stored value when it is written
+//           back.
+//   share   for rows that must hold still while related rows are written:
+//           others can still read and share-lock them, but not change them.
+//
+// A transaction that is refused a row waits for the one holding it to end.
+// Reads that ask for no lock are not held up. The database locks the rows
+// it reads to answer the select, which without an index to use can be far
+// more than the rows returned.
+export type LockMode = 'update' | 'share';
+
 export type SelectOptions<T, M = EmptyAliasMap> = {
   where?: Where<T>;
   limit?: number;
@@ -199,6 +214,9 @@ export type SelectOptions<T, M = EmptyAliasMap> = {
   groupBy?: Expr<T, M> | readonly Expr<T, M>[];
   // Keyset/cursor pagination — mutually exclusive with limit/offset.
   keyset?: Keyset<T, M>;
+  // Lock the rows read (see LockMode). Only inside db.transaction(), and
+  // only on a single-table select: not with join, aggregates or groupBy.
+  lock?: LockMode;
 };
 
 // -----------------------------------------------------------------------------
@@ -427,6 +445,9 @@ export type CreateDbCoreOptions<T, H> = {
   columns?: TableColumns<T>;
 };
 
+// `lock?: never` on the join overloads: a locking read covers one table, so
+// `lock` beside `join` is a compile error (and throws at runtime).
+//
 // Overload ordering is significant — TS picks the first matching signature.
 // Join-bearing overloads come first so they win when `join` is present;
 // when absent, control falls through to the column-projection and bare-T[]
@@ -453,6 +474,7 @@ export type SelectFn<T, H = NoHydration> = {
       join: J;
       aggregates?: A;
       hydrate?: readonly HK[];
+      lock?: never;
     },
   ): Promise<
     Array<OuterRow<T, K> & JoinAliasEntry<J> & AggregateOut<T, A> & Pick<H, HK>>
@@ -470,6 +492,7 @@ export type SelectFn<T, H = NoHydration> = {
       join: J;
       aggregates?: A;
       hydrate?: readonly HK[];
+      lock?: never;
     },
   ): Promise<
     Array<OuterRow<T, K> & AllJoinEntries<J> & AggregateOut<T, A> & Pick<H, HK>>
@@ -514,6 +537,7 @@ export type SelectWithCountFn<T, H = NoHydration> = {
       join: J;
       aggregates?: A;
       hydrate?: readonly HK[];
+      lock?: never;
     },
   ): Promise<{
     rows: Array<
@@ -534,6 +558,7 @@ export type SelectWithCountFn<T, H = NoHydration> = {
       join: J;
       aggregates?: A;
       hydrate?: readonly HK[];
+      lock?: never;
     },
   ): Promise<{
     rows: Array<
@@ -672,8 +697,24 @@ export function createDbCore<T, H = NoHydration>(
   // the return type at the call site; `SelectInput<T>` widens options to
   // include `join?` so the runtime can read it. Casts at assignment
   // restore each public multi-overload type.
-  const doSelect = async (callOptions?: SelectRuntimeInput<T>) => {
+  //
+  // It comes in two steps. prepareSelect is everything that happens before
+  // the database is reached, the checks and the SQL, and runSelect sends
+  // what it made. They are apart so that selectWithCount can finish the
+  // first before issuing either of its queries: a select that is refused
+  // then sends no count.
+  const prepareSelect = (callOptions?: SelectRuntimeInput<T>) => {
     const options = withDeclaredColumns(callOptions);
+    // Outside a transaction each statement commits by itself, so the lock
+    // would be gone before the caller could use what it read. A driver that
+    // cannot say (a stand-in without `inTransaction`) is taken at its word.
+    if (options?.lock !== undefined && driver.inTransaction?.() === false) {
+      throw new TypeError(
+        `altacore: select 'lock' needs a transaction. Outside ` +
+          `db.transaction() the lock is released as soon as the statement ` +
+          `ends.`,
+      );
+    }
     // Resolve + validate hydration before touching SQL so a bad hydrate key
     // or a projected-away FK column fails without a round-trip.
     const hydrations = resolveHydration(
@@ -690,14 +731,18 @@ export function createDbCore<T, H = NoHydration>(
     if (joins && !options?.aggregates && !options?.groupBy) {
       assertJoinColumns(joins);
     }
-    const { sql, params, internalColumns } = buildSelect<T>(
-      table,
-      dialect,
-      options,
+    const built = buildSelect<T>(table, dialect, options);
+    return { built, joins, hydrations, aggregates: options?.aggregates };
+  };
+
+  const runSelect = async (prepared: ReturnType<typeof prepareSelect>) => {
+    const { built, joins, hydrations, aggregates } = prepared;
+    const result = await driver.query<Record<string, unknown>>(
+      built.sql,
+      built.params,
     );
-    const result = await driver.query<Record<string, unknown>>(sql, params);
     // Columns the builder read for itself are not part of the row.
-    for (const column of internalColumns ?? []) {
+    for (const column of built.internalColumns ?? []) {
       for (const row of result.rows) Reflect.deleteProperty(row, column);
     }
     const rows = joins
@@ -706,9 +751,16 @@ export function createDbCore<T, H = NoHydration>(
     // Same rationale as count(): pg returns COUNT/SUM/AVG as bigint/numeric
     // strings. Coerce those aggregate outputs to numbers (their typed result
     // shape). min/max are left as-is — they preserve the source column type.
-    if (options?.aggregates) coerceNumericAggregates(rows, options.aggregates);
+    if (aggregates) coerceNumericAggregates(rows, aggregates);
     if (hydrations.length > 0) await hydrateRows(rows, hydrations);
     return rows as unknown as T[];
+  };
+
+  // An async function, so a select that is refused rejects instead of
+  // throwing; the query is still issued before the call returns.
+  const doSelect = async (callOptions?: SelectRuntimeInput<T>) => {
+    const rows = await runSelect(prepareSelect(callOptions));
+    return rows;
   };
 
   const select = doSelect as unknown as SelectFn<T, H>;
@@ -721,6 +773,7 @@ export function createDbCore<T, H = NoHydration>(
   };
 
   const selectWithCount = (async (options?: SelectRuntimeInput<T>) => {
+    const prepared = prepareSelect(options);
     // The count must reflect the unpaginated set, so drop limit/offset.
     // where + join are preserved so the count matches the rows' filter.
     // Cast on `join`: the internal SelectInput widens it to AnyJoin<any>
@@ -731,12 +784,11 @@ export function createDbCore<T, H = NoHydration>(
       join: options?.join as CountOptions<T>['join'],
     };
     const [rows, total] = await Promise.all([
-      doSelect(options),
+      runSelect(prepared),
       count(countOpts),
     ]);
     return { rows, total };
   }) as unknown as SelectWithCountFn<T, H>;
-
   const insert = async (values: Partial<T>): Promise<T> => {
     const { sql, params } = buildInsert<T>(
       table,
