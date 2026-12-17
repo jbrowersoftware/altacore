@@ -1,6 +1,6 @@
 # CLAUDE_ALTACORE.md — Altacore usage reference
 
-Guidance for Claude Code when working in a project that **consumes the `altacore` npm package** (v0.2.x). This file is self-contained — everything needed to write correct Altacore code is here; do not read `node_modules/altacore`.
+Guidance for Claude Code when working in a project that **consumes the `altacore` npm package** (v0.3.x). This file is self-contained — everything needed to write correct Altacore code is here; do not read `node_modules/altacore`.
 
 Altacore is a lightweight, functional, TypeScript-first ORM for **PostgreSQL (`pg`)**, **MySQL (`mysql2`)**, and **Microsoft SQL Server (`mssql`)**. One API across all three; drivers are optional peer dependencies (install only the one in use). Requires Node ≥ 20. Ships dual ESM/CJS with full `.d.ts` types. No classes, no decorators — factory functions and plain data only.
 
