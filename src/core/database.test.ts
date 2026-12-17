@@ -591,3 +591,142 @@ describe('db.transaction', () => {
     });
   });
 });
+
+// One transaction through everything added beside it: declared columns, a
+// search, a rank to order by, a locking read, an exists condition and the
+// guard on writes.
+describe('features together', () => {
+  type Part = { id: number; name: string; bin: string; qty: number };
+  type Move = { id: number; partId: number; qty: number };
+  const columns = { id: true, name: true, bin: true, qty: true } as const;
+  const partColumns =
+    '"id" AS "id", "name" AS "name", "bin" AS "bin", "qty" AS "qty"';
+
+  // Names that start with the term first.
+  const startsWith = (term: string) =>
+    ({
+      case: [
+        {
+          when: { search: { term, strings: ['name'], match: 'prefix' } },
+          then: 0,
+        },
+      ],
+      else: 1,
+    }) as const;
+
+  const lockedSearch =
+    `SELECT ${partColumns} FROM "part" ` +
+    `WHERE ("name" ILIKE $1 ESCAPE '!' OR "bin" ILIKE $2 ESCAPE '!') ` +
+    `ORDER BY CASE WHEN "name" ILIKE $3 ESCAPE '!' THEN 0 ELSE 1 END ASC, ` +
+    `"id" ASC LIMIT 1 FOR UPDATE`;
+
+  it('locks the best match of a search, then writes by it', async () => {
+    const { db, log } = makeDb({
+      rows: (sql) =>
+        sql.startsWith('SELECT')
+          ? [{ id: 4, name: 'Bolt', bin: 'A1', qty: 9 }]
+          : [],
+    });
+    const parts = createDbCore<Part>(db, 'part', { columns });
+    const moves = createDbCore<Move>(db, 'move');
+
+    const taken = await db.transaction(async () => {
+      const [part] = await parts.select({
+        where: { search: { term: 'bolt', strings: ['name', 'bin'] } },
+        orderBy: [startsWith('bolt'), { col: 'id' }],
+        limit: 1,
+        lock: 'update',
+      });
+      await parts.update({
+        where: { id: part?.id, exists: { table: moves, on: ['id', 'partId'] } },
+        set: { qty: 0 },
+      });
+      await moves.delete({ where: { partId: part?.id } });
+      return part?.qty;
+    });
+
+    expect(taken).toBe(9);
+    expect(log).toEqual([
+      'tx1: BEGIN',
+      `tx1: ${lockedSearch}`,
+      'tx1: UPDATE "part" SET "qty" = $1 WHERE "id" = $2 AND EXISTS ' +
+        '(SELECT 1 FROM "move" AS "_ex0" WHERE "_ex0"."partId" = "part"."id") ' +
+        `RETURNING ${partColumns}`,
+      'tx1: DELETE FROM "move" WHERE "partId" = $1',
+      'tx1: COMMIT',
+    ]);
+  });
+
+  it('rolls back, sending no write, when the locked row was not found', async () => {
+    const { db, log } = makeDb();
+    const parts = createDbCore<Part>(db, 'part', { columns });
+
+    await expect(
+      db.transaction(async () => {
+        const [part] = await parts.select({
+          where: { search: { term: 'bolt', strings: ['name', 'bin'] } },
+          orderBy: [startsWith('bolt'), { col: 'id' }],
+          limit: 1,
+          lock: 'update',
+        });
+        // No row, so no id: the guard refuses a write that would otherwise
+        // have reached every part.
+        await parts.update({ where: { id: part?.id }, set: { qty: 0 } });
+      }),
+    ).rejects.toThrow(/update 'where' has an undefined value for column "id"/);
+
+    expect(log).toEqual([
+      'tx1: BEGIN',
+      `tx1: ${lockedSearch}`,
+      'tx1: ROLLBACK',
+    ]);
+  });
+
+  it('pages a ranked search over a join, with its count, on the transaction', async () => {
+    const { db, log } = makeDb({
+      rows: (sql) =>
+        sql.includes('COUNT(*)')
+          ? [{ count: '3' }]
+          : [
+              {
+                id: 4,
+                name: 'Bolt',
+                bin: 'A1',
+                qty: 9,
+                _altacore_ord0: 0,
+                'm.qty': 2,
+              },
+            ],
+    });
+    const parts = createDbCore<Part>(db, 'part');
+    const moves = createDbCore<Move>(db, 'move');
+
+    const page = await db.transaction(() =>
+      parts.selectWithCount({
+        where: { search: { term: 'bolt', strings: ['name', 'bin'] } },
+        join: {
+          table: moves,
+          alias: 'm',
+          on: ['id', 'partId'],
+          select: { columns: ['qty'] },
+        },
+        orderBy: [startsWith('bolt'), { col: 'id' }],
+        limit: 10,
+      }),
+    );
+
+    // The rank the builder computed for itself is not part of the row.
+    expect(page).toEqual({
+      rows: [{ id: 4, name: 'Bolt', bin: 'A1', qty: 9, m: { qty: 2 } }],
+      total: 3,
+    });
+    expect(log).toHaveLength(4);
+    expect(log[1]).toContain('AS "_altacore_ord0" FROM "part"');
+    expect(log[2]).toBe(
+      'tx1: SELECT COUNT(*) AS count FROM "part" INNER JOIN "move" AS "m" ' +
+        `ON "part"."id" = "m"."partId" WHERE ("part"."name" ILIKE $1 ESCAPE '!' ` +
+        `OR "part"."bin" ILIKE $2 ESCAPE '!')`,
+    );
+    expect(log.every((line) => line.startsWith('tx1: '))).toBe(true);
+  });
+});

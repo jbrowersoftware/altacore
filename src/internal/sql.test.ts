@@ -5,6 +5,7 @@ import {
   buildInsert,
   buildSelect,
   buildUpdate,
+  type SelectInput,
 } from './sql.js';
 import { mssqlDialect, mysqlDialect, pgDialect } from './dialect.js';
 import type { DbCore } from '../core/dbCore.js';
@@ -1924,6 +1925,129 @@ describe('buildSelect — lock', () => {
     expect(() =>
       buildSelect<Row>('users', pgDialect, { lock: true as never }),
     ).toThrow(/unknown lock of type boolean/);
+  });
+});
+
+// The options were added one at a time; these pin what they emit side by
+// side, where each has to leave room for the others: a table hint beside a
+// WHERE, a locking clause after a LIMIT, and parameters numbered across a
+// where, a CASE and a cursor.
+describe('buildSelect — features together', () => {
+  const startsWith = (term: string | undefined) =>
+    ({
+      case: [
+        {
+          when: { search: { term, strings: ['name'], match: 'prefix' } },
+          then: 0,
+        },
+      ],
+      else: 1,
+    }) as const;
+
+  it('locks a ranked search page on each dialect', () => {
+    const options = {
+      where: { active: true, search: { term: 'jo', strings: ['name', 'bio'] } },
+      orderBy: [startsWith('jo'), { col: 'id' }],
+      limit: 5,
+      lock: 'update',
+    } satisfies SelectInput<Row>;
+    const params = [true, '%jo%', '%jo%', 'jo%'];
+
+    expect(buildSelect<Row>('users', pgDialect, options)).toEqual({
+      sql:
+        'SELECT * FROM "users" WHERE "active" = $1 AND ' +
+        `("name" ILIKE $2 ESCAPE '!' OR "bio" ILIKE $3 ESCAPE '!') ` +
+        `ORDER BY CASE WHEN "name" ILIKE $4 ESCAPE '!' THEN 0 ELSE 1 END ASC, ` +
+        '"id" ASC LIMIT 5 FOR UPDATE',
+      params,
+    });
+    expect(buildSelect<Row>('users', mysqlDialect, options)).toEqual({
+      sql:
+        'SELECT * FROM `users` WHERE `active` = ? AND ' +
+        "(`name` LIKE ? ESCAPE '!' OR `bio` LIKE ? ESCAPE '!') " +
+        "ORDER BY CASE WHEN `name` LIKE ? ESCAPE '!' THEN 0 ELSE 1 END ASC, " +
+        '`id` ASC LIMIT 5 FOR UPDATE',
+      params,
+    });
+    expect(buildSelect<Row>('users', mssqlDialect, options)).toEqual({
+      sql:
+        'SELECT * FROM [users] WITH (UPDLOCK, ROWLOCK) WHERE [active] = @p1 AND ' +
+        "([name] LIKE @p2 ESCAPE '!' OR [bio] LIKE @p3 ESCAPE '!') " +
+        "ORDER BY CASE WHEN [name] LIKE @p4 ESCAPE '!' THEN 0 ELSE 1 END ASC, " +
+        '[id] ASC OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY',
+      params,
+    });
+  });
+
+  it('keeps the lock when a blank term leaves nothing to search or rank by', () => {
+    const options = {
+      where: { search: { term: '  ', strings: ['name', 'bio'] } },
+      orderBy: startsWith(undefined),
+      limit: 5,
+      lock: 'update',
+    } as const;
+
+    expect(buildSelect<Row>('users', pgDialect, options)).toEqual({
+      sql: 'SELECT * FROM "users" LIMIT 5 FOR UPDATE',
+      params: [],
+    });
+    expect(buildSelect<Row>('users', mssqlDialect, options)).toEqual({
+      sql:
+        'SELECT * FROM [users] WITH (UPDLOCK, ROWLOCK) ' +
+        'ORDER BY (SELECT NULL) OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY',
+      params: [],
+    });
+  });
+
+  it('share-locks a full-text search on each dialect', () => {
+    const options = {
+      where: {
+        search: { term: 'jo sm', strings: ['name', 'bio'], match: 'words' },
+      },
+      lock: 'share',
+    } as const;
+
+    expect(buildSelect<Row>('users', pgDialect, options)).toEqual({
+      sql:
+        `SELECT * FROM "users" WHERE to_tsvector('simple', ` +
+        `coalesce("name", '') || ' ' || coalesce("bio", '')) ` +
+        `@@ to_tsquery('simple', $1) FOR SHARE`,
+      params: ['jo:* & sm:*'],
+    });
+    expect(buildSelect<Row>('users', mysqlDialect, options)).toEqual({
+      sql:
+        'SELECT * FROM `users` WHERE MATCH(`name`, `bio`) ' +
+        'AGAINST (? IN BOOLEAN MODE) LOCK IN SHARE MODE',
+      params: ['+jo* +sm*'],
+    });
+    expect(buildSelect<Row>('users', mssqlDialect, options)).toEqual({
+      sql:
+        'SELECT * FROM [users] WITH (REPEATABLEREAD, ROWLOCK) WHERE ' +
+        '(CONTAINS(([name], [bio]), @p1) AND CONTAINS(([name], [bio]), @p2))',
+      params: ['"jo*"', '"sm*"'],
+    });
+  });
+
+  it('locks a keyset page whose cursor leads with a rank', () => {
+    expect(
+      buildSelect<Row>('users', mssqlDialect, {
+        keyset: {
+          keys: [{ expr: startsWith('jo') }, { expr: { col: 'id' } }],
+          after: [0, 40],
+          limit: 10,
+        },
+        lock: 'update',
+      }),
+    ).toEqual({
+      sql:
+        'SELECT * FROM [users] WITH (UPDLOCK, ROWLOCK) WHERE ' +
+        "(CASE WHEN [name] LIKE @p1 ESCAPE '!' THEN 0 ELSE 1 END > @p2 OR " +
+        "(CASE WHEN [name] LIKE @p3 ESCAPE '!' THEN 0 ELSE 1 END = @p4 " +
+        'AND [id] > @p5)) ' +
+        "ORDER BY CASE WHEN [name] LIKE @p6 ESCAPE '!' THEN 0 ELSE 1 END ASC, " +
+        '[id] ASC OFFSET 0 ROWS FETCH NEXT 10 ROWS ONLY',
+      params: ['jo%', 0, 'jo%', 0, 40, 'jo%'],
+    });
   });
 });
 
