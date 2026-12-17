@@ -1,22 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type { DbCore } from '../core/dbCore.js';
-import { assertWhereDefined, buildWhere, type SqlDialect } from './where.js';
+import { mssqlDialect, mysqlDialect, pgDialect } from './dialect.js';
+import { assertWhereDefined, buildWhere } from './where.js';
 
-const pg: SqlDialect = {
-  placeholder: (i) => `$${i}`,
-  quoteIdentifier: (name) => `"${name}"`,
-  formatLimitOffset: () => '',
-  returningStrategy: 'none',
-  stringAgg: (expr, sep) => `STRING_AGG(${expr}, ${sep})`,
-};
-
-const mysql: SqlDialect = {
-  placeholder: () => '?',
-  quoteIdentifier: (name) => `\`${name}\``,
-  formatLimitOffset: () => '',
-  returningStrategy: 'none',
-  stringAgg: (expr, sep) => `GROUP_CONCAT(${expr} SEPARATOR ${sep})`,
-};
+const pg = pgDialect;
+const mysql = mysqlDialect;
 
 type Row = {
   id: number;
@@ -348,5 +336,122 @@ describe('assertWhereDefined', () => {
         'update',
       ),
     ).not.toThrow();
+  });
+});
+
+describe('buildWhere — search', () => {
+  type Person = { id: number; first: string; last: string; active: boolean };
+
+  it('ANDs a search with the other conditions and numbers params in order', () => {
+    const r = buildWhere<Person>(
+      {
+        active: true,
+        search: { term: 'smi', strings: ['first', 'last'] },
+        id: { gt: 10 },
+      },
+      pg,
+    );
+    expect(r.sql).toBe(
+      `"active" = $1 AND ("first" ILIKE $2 ESCAPE '!' OR ` +
+        `"last" ILIKE $3 ESCAPE '!') AND "id" > $4`,
+    );
+    expect(r.params).toEqual([true, '%smi%', '%smi%', 10]);
+  });
+
+  it('continues placeholder numbering from the offset', () => {
+    const r = buildWhere<Person>(
+      { search: { term: 'smi', strings: ['last'], match: 'prefix' } },
+      mssqlDialect,
+      2,
+    );
+    expect(r.sql).toBe("[last] LIKE @p3 ESCAPE '!'");
+  });
+
+  it('qualifies searched columns with the table when one is given', () => {
+    const r = buildWhere<Person>(
+      {
+        search: { term: 'jo smi', strings: ['first', 'last'], match: 'words' },
+      },
+      mysql,
+      0,
+      'people',
+    );
+    expect(r.sql).toBe(
+      'MATCH(`people`.`first`, `people`.`last`) AGAINST (? IN BOOLEAN MODE)',
+    );
+    expect(r.params).toEqual(['+jo* +smi*']);
+  });
+
+  it('composes inside an or group', () => {
+    const r = buildWhere<Person>(
+      {
+        or: [
+          { id: 7 },
+          {
+            search: { term: 'smi', strings: ['first', 'last'], match: 'exact' },
+          },
+        ],
+      },
+      pg,
+    );
+    expect(r.sql).toBe('("id" = $1 OR ("first" = $2 OR "last" = $3))');
+  });
+
+  it('searches the sub-table inside an EXISTS filter, by its alias', () => {
+    type Order = { personId: number; note: string };
+    const orders = { tableName: 'orders' } as DbCore<Order>;
+    const r = buildWhere<Person>(
+      {
+        exists: {
+          table: orders,
+          on: ['id', 'personId'],
+          where: { search: { term: 'rush', strings: ['note'] } },
+        },
+      },
+      pg,
+      0,
+      undefined,
+      'people',
+    );
+    expect(r.sql).toBe(
+      'EXISTS (SELECT 1 FROM "orders" AS "_ex0" WHERE ' +
+        `"_ex0"."personId" = "people"."id" AND ` +
+        `"_ex0"."note" ILIKE $1 ESCAPE '!')`,
+    );
+  });
+
+  it('adds nothing for a blank term, leaving the rest of the where', () => {
+    const r = buildWhere<Person>(
+      { active: true, search: { term: ' ', strings: ['last'] } },
+      pg,
+    );
+    expect(r).toEqual({ sql: '"active" = $1', params: [true] });
+  });
+});
+
+describe('assertWhereDefined — search', () => {
+  type Person = { id: number; last: string };
+
+  it('accepts a search that has a term', () => {
+    expect(() =>
+      assertWhereDefined<Person>(
+        { search: { term: 'smi', strings: ['last'] } },
+        'update',
+      ),
+    ).not.toThrow();
+  });
+
+  it('throws on a search with a blank or missing term', () => {
+    for (const term of ['', '  ', undefined]) {
+      expect(() =>
+        assertWhereDefined<Person>(
+          { id: 1, search: { term, strings: ['last'] } },
+          'delete',
+        ),
+      ).toThrow(
+        `altacore: delete 'where' has a search with no term ` +
+          `(refusing to ignore the condition on a write).`,
+      );
+    }
   });
 });

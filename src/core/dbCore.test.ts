@@ -1077,3 +1077,89 @@ describe('declared columns', () => {
     ).toThrow(`altacore: 'columns' for table "wo" cannot be empty.`);
   });
 });
+
+describe('search', () => {
+  type Customer = {
+    id: number;
+    number: number;
+    firstName: string;
+    lastName: string;
+    street?: string;
+    active: boolean;
+    createdAt: Date;
+  };
+
+  it('select() filters by a multi-column search alongside other conditions', async () => {
+    const { db, calls } = makeFakeDb([], 0, mssqlDialect, 'mssql');
+    const customers = createDbCore<Customer>(db, 'Customer');
+
+    await customers.select({
+      where: {
+        active: true,
+        search: {
+          term: 'jo smi',
+          strings: ['firstName', 'lastName', 'street'],
+          numbers: ['number'],
+          match: 'words',
+        },
+      },
+      orderBy: { col: 'lastName' },
+      limit: 25,
+    });
+
+    expect(calls[0]?.sql).toBe(
+      'SELECT * FROM [Customer] WHERE [active] = @p1 AND ' +
+        '(CONTAINS(([firstName], [lastName], [street]), @p2) AND ' +
+        'CONTAINS(([firstName], [lastName], [street]), @p3)) ' +
+        'ORDER BY [lastName] ASC OFFSET 0 ROWS FETCH NEXT 25 ROWS ONLY',
+    );
+    expect(calls[0]?.params).toEqual([true, '"jo*"', '"smi*"']);
+  });
+
+  it('selectWithCount applies the same search to the rows and the count', async () => {
+    const { db, calls } = makeFakeDb([{ count: 2 }], 1, mysqlDialect, 'mysql');
+    const customers = createDbCore<Customer>(db, 'customer');
+
+    await customers.selectWithCount({
+      where: {
+        search: { term: 'smi', strings: ['lastName'], match: 'prefix' },
+      },
+      limit: 10,
+    });
+
+    expect(calls.map((c) => c.sql).sort()).toEqual([
+      "SELECT * FROM `customer` WHERE `lastName` LIKE ? ESCAPE '!' LIMIT 10",
+      "SELECT COUNT(*) AS count FROM `customer` WHERE `lastName` LIKE ? ESCAPE '!'",
+    ]);
+  });
+
+  it('types strings and numbers to columns of that kind (type-level)', async () => {
+    const { db } = makeFakeDb([{ count: 0 }]);
+    const customers = createDbCore<Customer>(db, 'customer');
+
+    // An optional string column is searchable; the rest must fail to compile
+    // exactly where marked. (The builder does not know column types, so these
+    // still run.)
+    await customers.count({
+      where: { search: { term: 'x', strings: ['street'], numbers: ['id'] } },
+    });
+    await customers.count({
+      // @ts-expect-error `number` is not a string column
+      where: { search: { term: 'x', strings: ['number'] } },
+    });
+    await customers.count({
+      // @ts-expect-error `lastName` is not a number column
+      where: { search: { term: 'x', numbers: ['lastName'] } },
+    });
+    await customers.count({
+      // @ts-expect-error a Date column is neither
+      where: { search: { term: 'x', strings: ['createdAt'] } },
+    });
+    await expect(
+      customers.count({
+        // @ts-expect-error unknown match
+        where: { search: { term: 'x', strings: ['lastName'], match: 'fuzzy' } },
+      }),
+    ).rejects.toThrow(/unknown search match "fuzzy"/);
+  });
+});

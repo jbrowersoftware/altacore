@@ -630,7 +630,7 @@ await users.select({
 });
 ```
 
-Empty groups (`or: []`, `and: []`) and empty branches are skipped, so you can build them conditionally without guarding for the empty case. `and`, `or`, `exists`, and `notExists` are all reserved keys in `where`, so columns literally named that way can't be filtered through the property syntax — wrap them in a group instead.
+Empty groups (`or: []`, `and: []`) and empty branches are skipped, so you can build them conditionally without guarding for the empty case. `and`, `or`, `exists`, `notExists`, and `search` are all reserved keys in `where`, so columns literally named that way can't be filtered through the property syntax — wrap them in a group instead.
 
 ### `EXISTS` / `NOT EXISTS` subqueries
 
@@ -660,6 +660,70 @@ WHERE "active" = $1
 ```
 
 `notExists` emits `NOT EXISTS` (e.g. "users with no orders"). Pass an array to require several, and EXISTS works inside `and` / `or` groups too. Each subquery gets a unique `_exN` alias, so multiple (and nested) subqueries never collide.
+
+### Searching across columns
+
+`where` accepts a reserved `search` key for the search-box case: one term matched against several columns, any of which may hit.
+
+```ts
+await customers.select({
+  where: {
+    active: true,
+    search: {
+      term: 'jo smi',
+      strings: ['firstName', 'lastName', 'street'],
+      numbers: ['customerNumber'],
+      match: 'words',
+    },
+  },
+});
+```
+
+`strings` and `numbers` are typed to the columns of that kind and are compared differently, which is why they are listed separately. `match` chooses how the term is compared, and with it whether an index can answer the search:
+
+| `match`              | A row matches when…                                     | SQL                                             | Index that makes it fast                           |
+| -------------------- | ------------------------------------------------------- | ----------------------------------------------- | -------------------------------------------------- |
+| `contains` (default) | the term appears anywhere in a column                   | `col LIKE '%term%'`                             | none: every row the rest of `where` leaves is read |
+| `prefix`             | a column starts with the term                           | `col LIKE 'term%'`; integer ranges on `numbers` | an ordinary index on each searched column          |
+| `exact`              | a column equals the term                                | `col = term`                                    | an ordinary index on each searched column          |
+| `words`              | every word of the term begins a word in a string column | the engine's full-text predicate                | one full-text index over the `strings` columns     |
+
+- **`contains` suits a list something else already narrows** (one customer's invoices). On a large table with nothing else to narrow it, it is a full scan on every keystroke.
+- **`words` is the mode for a search box over a large table.** `'jo smi'` finds John Smith whether the two words sit in one column or two. It does not find Johnson from `'hns'`: a full-text index holds words, not fragments.
+- **Numbers match by their digits.** Under `prefix` and `words`, `'647'` matches 647, 6470–6479, 64700–64799 and so on, written as ranges an index can seek. `words` consults `numbers` only when the whole term is a number. Values are limited to the 32-bit integer range.
+- **Wildcards in the term are escaped** (`%`, `_`, and `[` on SQL Server), so they match literally.
+- **Matching ignores case**: `LIKE` under the default collations of MySQL and SQL Server, `ILIKE` on PostgreSQL. `exact` uses `=` and follows the column's collation.
+- **A blank or `undefined` term adds no condition**, so the term can come straight from an optional query parameter. A term that cannot match any listed column (letters against `numbers` only) matches nothing. `update` and `delete` reject a search with no term.
+- **`search` composes like any other condition**: beside column conditions, inside `and` / `or`, and inside an `exists` sub-filter to search a related table.
+
+#### Full-text indexes for `words`
+
+`words` relies on an index you create once per table. Without it the query is an error on SQL Server and MySQL, and a scan on PostgreSQL.
+
+```sql
+-- SQL Server. Needs a full-text catalog; KEY INDEX names the table's
+-- unique, single-column, non-nullable key index.
+CREATE FULLTEXT INDEX ON dbo.Customer (FirstName, LastName, Street)
+  KEY INDEX PK_Customer WITH STOPLIST = OFF;
+
+-- MySQL. The index must cover exactly the columns listed in `strings`.
+CREATE FULLTEXT INDEX ft_customer_search
+  ON customer (firstName, lastName, street);
+
+-- PostgreSQL. The expression must be the one Altacore emits: the `strings`
+-- columns in order, each in coalesce(…, ''), joined with ' '.
+CREATE INDEX customer_search ON customer USING GIN (
+  to_tsvector('simple',
+    coalesce("firstName", '') || ' ' || coalesce("lastName", '') || ' ' ||
+    coalesce("street", ''))
+);
+```
+
+Each engine decides for itself what a word is, so check `words` against your own data:
+
+- **SQL Server** fills its index in the background; a new row can take a moment to become searchable.
+- **MySQL** does not index words shorter than `innodb_ft_min_token_size` (3 by default) or words on its stopword list.
+- **PostgreSQL** can also index `contains` and `prefix` searches, with a `pg_trgm` GIN index on the column.
 
 ### Ordering
 

@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`columns` option on `createDbCore`** — declare the row type's keys so the core names every column it reads, each aliased to its key, in place of `SELECT *` / `RETURNING *` / `OUTPUT INSERTED.*`. This fixes rows reading back `undefined` on MySQL and SQL Server when a key differs from its column by case (`woNumber` for a column declared `wonumber`): those engines accept the key in `where` and `orderBy`, but a `SELECT *` row carries the column's own spelling. Usage: `createDbCore<T>(db, table, { columns: { id: true, woNumber: true } })`; every key of `T` is required at compile time. It applies to `select`, `selectWithCount`, hydration lookups into the core, and the rows returned by `insert` / `update` on pg and mssql. Opt-in: a core without it is unchanged.
 - New public type export: `TableColumns`.
+- **`search` condition in `where`** — one term matched against several columns, for search boxes: `where: { search: { term, strings, numbers, match } }`. `match` is `contains` (default, `LIKE '%term%'`), `prefix` (`LIKE 'term%'`, and seekable integer ranges on number columns), `exact`, or `words`, which uses the engine's full-text index (`CONTAINS` on SQL Server, `MATCH … AGAINST` on MySQL, `to_tsvector @@ to_tsquery` on PostgreSQL) so a multi-column search stays fast on a large table. Wildcards in the term are escaped per dialect, matching ignores case, a blank term adds no condition, and `strings` / `numbers` are typed to columns of that kind. It composes inside `and` / `or` and `exists` sub-filters. `words` needs a full-text index you create; see the README for the DDL per engine.
+- New public type exports: `SearchSpec`, `SearchMatch`.
 
 ### Fixed
 
@@ -21,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`update` and `delete` throw when `where` holds an `undefined` value**, at any depth (including `and` / `or` branches and `exists` sub-filters). The condition used to be dropped, so `where: { orderId: 7, lineNo: undefined }` wrote every line of order 7. `select` and `count` are unchanged and still skip `undefined` values. Code that relied on a write ignoring an `undefined` condition must leave the key out instead.
 - **`DriverFactory` returns `Promise<Driver>`** (was `Driver`), because a factory now awaits the import of its package. Type-only; no public function accepts a `DriverFactory`.
+- **`search` is now a reserved key in `where`**, alongside `and`, `or`, `exists` and `notExists`. A column literally named `search` can no longer be filtered through the property syntax.
+- **`SqlDialect` gains four required members** used by `search`: `likeOperator`, `likeExtraWildcards`, `castToText` and `fullText`. The three built-in dialects are unaffected; a hand-built `SqlDialect` must add them.
 
 ## [0.2.1] - 2026-08-17
 

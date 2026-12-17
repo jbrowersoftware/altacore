@@ -27,6 +27,8 @@ export type {
   OnPair,
   OnSpec,
   OrderBy,
+  SearchMatch,
+  SearchSpec,
   SelectFn,
   SelectOptions,
   SelectWithCountFn,

@@ -43,6 +43,22 @@ export const pgDialect: SqlDialect = {
   formatLimitOffset: standardLimitOffset,
   returningStrategy: 'returning',
   stringAgg: (expr, separator) => `STRING_AGG(${expr}, ${separator})`,
+  likeOperator: 'ILIKE',
+  likeExtraWildcards: '',
+  castToText: (expr) => `CAST(${expr} AS TEXT)`,
+  // The columns are joined into one document, so the tokens may sit in
+  // different columns. The 'simple' configuration neither stems nor drops
+  // stop words. A GIN index on this same to_tsvector expression serves it.
+  fullText: (columns, tokens, addParam) => {
+    const document = columns
+      .map((column) => `coalesce(${column}, '')`)
+      .join(` || ' ' || `);
+    const query = tokens.map((token) => `${token}:*`).join(' & ');
+    return (
+      `to_tsvector('simple', ${document}) @@ ` +
+      `to_tsquery('simple', ${addParam(query)})`
+    );
+  },
 };
 
 export const mysqlDialect: SqlDialect = {
@@ -55,6 +71,16 @@ export const mysqlDialect: SqlDialect = {
   returningStrategy: 'none',
   stringAgg: (expr, separator) =>
     `GROUP_CONCAT(${expr} SEPARATOR ${separator})`,
+  likeOperator: 'LIKE',
+  likeExtraWildcards: '',
+  castToText: (expr) => `CAST(${expr} AS CHAR)`,
+  // MATCH reads its columns as one document, so the tokens may sit in
+  // different columns; `+token*` requires a word that starts with the token.
+  // Needs a FULLTEXT index over exactly these columns.
+  fullText: (columns, tokens, addParam) => {
+    const query = tokens.map((token) => `+${token}*`).join(' ');
+    return `MATCH(${columns.join(', ')}) AGAINST (${addParam(query)} IN BOOLEAN MODE)`;
+  },
 };
 
 export const mssqlDialect: SqlDialect = {
@@ -66,6 +92,23 @@ export const mssqlDialect: SqlDialect = {
   formatLimitOffset: mssqlLimitOffset,
   returningStrategy: 'output',
   stringAgg: (expr, separator) => `STRING_AGG(${expr}, ${separator})`,
+  likeOperator: 'LIKE',
+  likeExtraWildcards: '[',
+  castToText: (expr) => `CAST(${expr} AS NVARCHAR(50))`,
+  // One CONTAINS per token. CONTAINS tests its condition against one column
+  // at a time, so `"john*" AND "smi*"` in a single predicate would need both
+  // words in the same column; separate predicates let them sit in different
+  // ones. Needs a full-text index covering these columns.
+  fullText: (columns, tokens, addParam) => {
+    const target =
+      columns.length === 1 ? columns[0]! : `(${columns.join(', ')})`;
+    const predicates = tokens.map(
+      (token) => `CONTAINS(${target}, ${addParam(`"${token}*"`)})`,
+    );
+    return predicates.length === 1
+      ? predicates[0]!
+      : `(${predicates.join(' AND ')})`;
+  },
 };
 
 export const DIALECTS: Record<DatabaseDriver, SqlDialect> = {

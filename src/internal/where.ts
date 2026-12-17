@@ -1,4 +1,5 @@
 import type { Where } from '../core/dbCore.js';
+import { buildSearch, type SearchSpecRuntime } from './search.js';
 
 export type SqlDialect = {
   // Render the placeholder for a 1-based parameter index.
@@ -26,6 +27,26 @@ export type SqlDialect = {
   // STRING_AGG; mysql uses GROUP_CONCAT(... SEPARATOR ...). Returns the full
   // function call without the trailing `AS <alias>`.
   stringAgg: (expr: string, separator: string) => string;
+
+  // --- Text search (the `search` where condition; see search.ts) ---
+
+  // Pattern-match operator that ignores case: LIKE where the default
+  // collations already do (mysql, mssql), ILIKE on pg.
+  likeOperator: 'LIKE' | 'ILIKE';
+  // Characters that are special in a LIKE pattern besides `%` and `_`
+  // (mssql reads `[` as the start of a character class).
+  likeExtraWildcards: string;
+  // Render a non-text column as text so it can be pattern-matched.
+  castToText: (expr: string) => string;
+  // Full-text predicate: true when every token begins a word in at least one
+  // of the columns. `columns` are rendered column references, `tokens` hold
+  // only letters and digits, and `addParam` binds a value and returns its
+  // placeholder. Needs a full-text index on those columns.
+  fullText: (
+    columns: readonly string[],
+    tokens: readonly string[],
+    addParam: (value: unknown) => string,
+  ) => string;
 };
 
 export type WhereSql = {
@@ -128,6 +149,17 @@ function buildInternal<T>(
       const combined =
         branchSqls.length === 1 ? branchSqls[0]! : branchSqls.join(joiner);
       parts.push(branchSqls.length > 1 ? `(${combined})` : combined);
+      continue;
+    }
+
+    if (column === 'search') {
+      const sql = buildSearch(
+        condition as SearchSpecRuntime,
+        dialect,
+        prefix,
+        addParam,
+      );
+      if (sql) parts.push(sql);
       continue;
     }
 
@@ -272,6 +304,20 @@ export function assertWhereDefined<T>(
       const specs = Array.isArray(condition) ? condition : [condition];
       for (const spec of specs as readonly ExistsSpecRuntime[]) {
         assertWhereDefined(spec.where, operation);
+      }
+      continue;
+    }
+
+    // A search with no term adds no condition, which on a write is the same
+    // hazard as an undefined value.
+    if (column === 'search') {
+      if (condition === undefined) continue;
+      const term = (condition as SearchSpecRuntime).term;
+      if (typeof term !== 'string' || term.trim() === '') {
+        throw new TypeError(
+          `altacore: ${operation} 'where' has a search with no term ` +
+            `(refusing to ignore the condition on a write).`,
+        );
       }
       continue;
     }

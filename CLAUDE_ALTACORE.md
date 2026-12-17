@@ -114,7 +114,37 @@ where: {
 
 Operators: `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `in`, `nin`, `like`. There is **no `not`** operator yet.
 
-**Reserved top-level keys** in `where`: `and`, `or`, `exists`, `notExists`. Columns literally named these can't use the property syntax — wrap them in a group.
+**Reserved top-level keys** in `where`: `and`, `or`, `exists`, `notExists`, `search`. Columns literally named these can't use the property syntax — wrap them in a group.
+
+### Search (one term, several columns)
+
+For a search box, use `search` instead of hand-building `or` + `like`:
+
+```ts
+where: {
+  active: true,
+  search: {
+    term: req.query.search,                 // blank / undefined → no condition
+    strings: ['firstName', 'lastName', 'street'],
+    numbers: ['customerNumber'],            // typed: only number columns allowed here
+    match: 'words',                         // 'contains' (default) | 'prefix' | 'exact' | 'words'
+  },
+}
+```
+
+| `match`    | Row matches when…                                       | Needs to be fast                               |
+| ---------- | ------------------------------------------------------- | ---------------------------------------------- |
+| `contains` | term anywhere in a column (`LIKE '%term%'`)             | nothing helps — scans; fine on a narrowed list |
+| `prefix`   | column starts with term (`LIKE 'term%'`, int ranges)    | ordinary index per searched column             |
+| `exact`    | column equals term                                      | ordinary index per searched column             |
+| `words`    | every word of the term begins a word in a string column | a **full-text index** over `strings`           |
+
+- Pick `words` for a search box over a large, un-narrowed table; pick `contains` only when another condition already narrows the rows. `words` matches word prefixes, not fragments (`'smi'` finds Smith, `'mit'` does not).
+- `words` throws a database error on MSSQL/MySQL if the table has no full-text index over those columns (MySQL: over exactly those columns). Adding one is a schema script, not something Altacore does.
+- Wildcards in the term are escaped for you; matching ignores case; never pre-wrap the term in `%`.
+- `numbers` under `prefix`/`words` match integers whose digits start with the term, as seekable ranges (32-bit range); `words` consults them only when the whole term is a number.
+- A term that can't match any listed column yields a never-true clause. `update`/`delete` throw on a search with no term.
+- Composes inside `and`/`or` and inside an `exists` sub-filter (to search a related table).
 
 ### Grouping
 
@@ -319,7 +349,7 @@ db.driver.dialect.placeholder(1); // '$1' / '?' / '@p1'
 ## Public exports
 
 Values: `createDatabase`, `createDbCore`, `VERSION`.
-Types: `Database`, `DatabaseConfig`, `DatabaseDriver`, `PoolConfig`, `DbCore`, `CreateDbCoreOptions`, `HydrationRelation`, `HydrationSpec`, `TableColumns`, `SelectOptions`, `CountOptions`, `UpdateOptions`, `DeleteOptions`, `Where`, `WhereCondition`, `WhereOperators`, `ExistsSpec`, `ColRef`, `Expr`, `OrderBy`, `Keyset`, `KeysetKey`, `Aggregate`, `JoinType`, `OnPair`, `OnSpec`, `JoinSelect`, `JoinSpec`, `AnyJoin`, `SelectFn`, `SelectWithCountFn`, `Driver`, `DriverFactory`, `QueryResult`.
+Types: `Database`, `DatabaseConfig`, `DatabaseDriver`, `PoolConfig`, `DbCore`, `CreateDbCoreOptions`, `HydrationRelation`, `HydrationSpec`, `TableColumns`, `SelectOptions`, `CountOptions`, `UpdateOptions`, `DeleteOptions`, `Where`, `WhereCondition`, `WhereOperators`, `ExistsSpec`, `SearchSpec`, `SearchMatch`, `ColRef`, `Expr`, `OrderBy`, `Keyset`, `KeysetKey`, `Aggregate`, `JoinType`, `OnPair`, `OnSpec`, `JoinSelect`, `JoinSpec`, `AnyJoin`, `SelectFn`, `SelectWithCountFn`, `Driver`, `DriverFactory`, `QueryResult`.
 
 Anything not in that list is internal and may change without a major bump. Do not mock `DbCore<T>` by hand-rolling partial objects — the shape includes `tableName` and `selectWithCount`; prefer building through `createDbCore` or typing mocks against `DbCore<T>` so additions surface as type errors.
 
@@ -333,9 +363,10 @@ Anything not in that list is internal and may change without a major bump. Do no
 6. `keyset` and `limit`/`offset` are mutually exclusive.
 7. `count()` over a join counts join-expanded rows; so does `selectWithCount`'s `total`.
 8. 1:N joined data is never array-shaped — rows duplicate; collapse with `groupBy` + aggregates.
-9. `and`/`or`/`exists`/`notExists` are reserved `where` keys.
+9. `and`/`or`/`exists`/`notExists`/`search` are reserved `where` keys.
 10. On MSSQL, always pass `orderBy` when paginating if you need stable pages.
 11. `hydrate` is for single FK-related records only — never lists; the FK column must survive a `columns` projection.
 12. Hydration keys must not share a name with a column or join alias on the same call — that throws.
 13. `update` / `delete` throw on an `undefined` value in `where`; `select` / `count` skip it. Check a key is defined before writing by it.
 14. MySQL / MSSQL: a row key that differs from its column by case reads back `undefined` unless the core declares `columns`.
+15. Search boxes go through `where.search`; `match: 'contains'` scans the table, `'words'` needs a full-text index.

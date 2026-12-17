@@ -32,10 +32,45 @@ export type WhereOperators<V> = {
 // Bare null is also accepted (translated to IS NULL) for the same reason.
 export type WhereCondition<V> = V | null | WhereOperators<V>;
 
-// 'and'/'or'/'exists'/'notExists' are reserved group keys at the top level of
-// a Where<T>; columns with those names cannot be filtered via the property
-// syntax and must be addressed inside a group instead.
-type ReservedWhereKey = 'and' | 'or' | 'exists' | 'notExists';
+// 'and'/'or'/'exists'/'notExists'/'search' are reserved keys at the top level
+// of a Where<T>; columns with those names cannot be filtered via the property
+// syntax.
+type ReservedWhereKey = 'and' | 'or' | 'exists' | 'notExists' | 'search';
+
+// The keys of T whose (non-null) value is a V.
+type KeysOfValue<T, V> = {
+  [K in keyof T & string]-?: NonNullable<T[K]> extends V ? K : never;
+}[keyof T & string];
+
+// How a search term is compared (see SearchSpec).
+export type SearchMatch = 'contains' | 'prefix' | 'exact' | 'words';
+
+// One term matched against several columns — a search box. A row matches
+// when any listed column does. `strings` and `numbers` are separate because
+// the two are compared differently and a row type is erased at runtime.
+//
+//   contains (default)  the term anywhere in a column (LIKE '%term%'). Works
+//                       on any table, but no index can serve it: the database
+//                       reads every row the rest of the where leaves.
+//   prefix              a column starts with the term (LIKE 'term%'; integer
+//                       ranges on numbers). An ordinary index on a searched
+//                       column can seek it.
+//   exact               a column equals the term. Seeks the same way.
+//   words               every word of the term begins a word somewhere in the
+//                       string columns ("jo smi" finds John Smith), through
+//                       the engine's full-text index — the mode that stays
+//                       fast across several columns of a large table. Needs a
+//                       full-text index on `strings`; number columns match
+//                       when the whole term is a number, by prefix.
+//
+// Wildcards in the term are escaped, matching ignores case, and a blank or
+// undefined term adds no condition.
+export type SearchSpec<T> = {
+  term: string | undefined;
+  strings?: readonly KeysOfValue<T, string>[];
+  numbers?: readonly KeysOfValue<T, number>[];
+  match?: SearchMatch;
+};
 
 type ColumnWhere<T> = {
   [K in keyof T as K extends ReservedWhereKey ? never : K]?: WhereCondition<
@@ -61,6 +96,7 @@ export type Where<T> = ColumnWhere<T> & {
   or?: readonly Where<T>[];
   exists?: ExistsSpec<T, any> | readonly ExistsSpec<T, any>[];
   notExists?: ExistsSpec<T, any> | readonly ExistsSpec<T, any>[];
+  search?: SearchSpec<T>;
 };
 /* eslint-enable @typescript-eslint/no-explicit-any */
 
